@@ -12,8 +12,9 @@ use crate::mesh::{
     make_mesh_bin, make_sphere, make_spring_coil, MeshData, Vertex,
 };
 
+// Rgba16Float render targets require 4x MSAA on the supported Metal path.
 pub const MSAA_SAMPLES: u32 = 4;
-const SHADOW_MAP_SIZE: u32 = 2048;
+const SHADOW_MAP_SIZE: u32 = 1024;
 const POLAROID_TEX_SIZE: u32 = 512;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
@@ -250,6 +251,10 @@ pub struct RenderStateInfo<'a> {
     pub lamp_on: f32,
     pub room_light_on: f32,
     pub lamp_aim: Vec3,
+    pub lamp_base_pos: Vec3,
+    pub clock_pos: Vec3,
+    pub polaroid_pos: Vec3,
+    pub trash_pos: Vec3,
     pub lamp_hover: bool,
     pub switch_hover: bool,
     pub polaroid_hover: bool,
@@ -669,12 +674,11 @@ impl DeskRenderer {
     }
 
     /// Steerable Pixar Luxo Jr. articulated dual-arm spring lamp with Natural Light bulb!
-    fn build_pixar_luxo_lamp(&mut self, lamp_on: f32, lamp_aim: Vec3, hover: bool) -> (Vec3, Vec3) {
-        let base = LAMP_BASE_POS;
-        let enamel = if hover { [0.88, 0.86, 0.82] } else { [0.80, 0.78, 0.74] };
-        let chrome = [0.76, 0.78, 0.82];
-        let dark_joint = [0.11, 0.12, 0.15];
-        let brass = [0.82, 0.64, 0.28];
+    fn build_pixar_luxo_lamp(&mut self, lamp_on: f32, lamp_aim: Vec3, base: Vec3, hover: bool) -> (Vec3, Vec3) {
+        let enamel = if hover { [0.13, 0.15, 0.18] } else { [0.035, 0.043, 0.055] };
+        let chrome = [0.25, 0.28, 0.33];
+        let dark_joint = [0.018, 0.022, 0.030];
+        let brass = [0.42, 0.48, 0.56];
 
         // Weighted stepped domed circular base + clickable crimson power switch
         self.cyls.push(InstanceRaw::new(
@@ -685,9 +689,16 @@ impl DeskRenderer {
             base + Vec3::new(0.0, 0.115, 0.0), Vec3::ZERO, Vec3::new(0.82, 0.075, 0.82),
             enamel, enamel, [0.0; 3], 0.25, 0.22, 0.75, 0, 0.0,
         ));
-        self.boxes.push(InstanceRaw::new(
-            base + Vec3::new(0.28, 0.135, 0.24), Vec3::new(0.0, 0.6, 0.0), Vec3::new(0.13, 0.065, 0.09),
-            [0.85, 0.15, 0.14], [0.85, 0.15, 0.14], [0.28 * lamp_on, 0.03, 0.03], 0.1, 0.3, 0.5, 0, 0.0,
+        // Recessed metal socket and a rounded red plunger with clear travel.
+        self.cyls.push(InstanceRaw::new(
+            base + Vec3::new(0.28, 0.105, 0.24), Vec3::ZERO, Vec3::new(0.20, 0.045, 0.20),
+            [0.10, 0.12, 0.15], [0.10, 0.12, 0.15], [0.0; 3], 0.82, 0.25, 0.2, 5, 0.0,
+        ));
+        let button_y = 0.135 + 0.065 * lamp_on;
+        self.spheres.push(InstanceRaw::new(
+            base + Vec3::new(0.28, button_y, 0.24), Vec3::ZERO, Vec3::new(0.12, 0.07, 0.12),
+            [0.72, 0.09, 0.075], [0.72, 0.09, 0.075], [0.06 * lamp_on, 0.0, 0.0],
+            0.24, 0.28, 0.32, 0, 0.0,
         ));
         self.cyls.push(InstanceRaw::new(
             base + Vec3::new(0.0, 0.22, 0.0), Vec3::ZERO, Vec3::new(0.24, 0.16, 0.24),
@@ -696,7 +707,7 @@ impl DeskRenderer {
 
         let p_base = base + Vec3::new(0.0, 0.30, 0.0);
         let p_elbow = base + Vec3::new(-0.34, 1.48, -0.18);
-        let p_wrist = LAMP_WRIST_POS;
+        let p_wrist = base + (LAMP_WRIST_POS - LAMP_BASE_POS);
 
         let side = Vec3::new(-0.42, 0.0, 0.91).normalize();
         let fwd_off = Vec3::new(0.09, 0.0, 0.04);
@@ -850,110 +861,76 @@ impl DeskRenderer {
         }
     }
 
-    /// Build a Modern Big-Digit 3D 7-Segment LED Desk Clock (HH:MM with glowing 3D digits!)
-    fn build_big_digit_led_clock(&mut self, wood1: [f32; 3], wood2: [f32; 3]) {
-        let center = Vec3::new(5.05, 0.36, -1.55);
+    /// Build a large glowing 7-segment clock in a satin-black tech housing.
+    fn build_big_digit_led_clock(&mut self, center: Vec3) {
         let q = Quat::from_euler(glam::EulerRot::YXZ, -0.24, -0.14, 0.0);
+        let case = [0.035, 0.045, 0.060];
+        let trim = [0.18, 0.22, 0.27];
+        let glass = [0.006, 0.018, 0.024];
+        let glow = [0.92, 0.94, 0.98];
 
-        // Beveled walnut wood outer shell + brushed aluminum rear feet
+        // Satin graphite body, metallic edge, and deep smoked display glass.
         self.boxes.push(InstanceRaw::from_quat(
-            center, q, Vec3::new(1.58, 0.72, 0.40),
-            wood1, wood2, [0.0; 3], 0.08, 0.34, 0.55, 1, 2.5,
+            center, q, Vec3::new(1.62, 0.78, 0.42),
+            case, case, [0.0; 3], 0.76, 0.24, 0.66, 5, 0.0,
         ));
-        // Smoked dark glossy glass front display bezel
         self.boxes.push(InstanceRaw::from_quat(
-            center + q * Vec3::new(0.0, 0.0, 0.185), q, Vec3::new(1.44, 0.58, 0.045),
-            [0.025, 0.028, 0.036], [0.025, 0.028, 0.036], [0.0; 3], 0.15, 0.06, 0.98, 0, 0.0,
+            center + q * Vec3::new(0.0, 0.0, 0.205), q, Vec3::new(1.49, 0.64, 0.035),
+            trim, trim, [0.0; 3], 0.88, 0.20, 0.72, 5, 0.0,
+        ));
+        self.boxes.push(InstanceRaw::from_quat(
+            center + q * Vec3::new(0.0, 0.0, 0.226), q, Vec3::new(1.43, 0.58, 0.018),
+            glass, glass, [0.0; 3], 0.12, 0.10, 0.98, 5, 0.0,
         ));
 
-        // Render REAL 3D Glowing 7-Segment Large Digits (HH : MM)
         let now = Local::now();
-        let h = now.hour();
-        let m = now.minute();
-        let blink = (now.second() % 2 == 0) as u8;
-        let digits = [(h / 10) as u8, (h % 10) as u8, (m / 10) as u8, (m % 10) as u8];
-        let xs = [-0.47_f32, -0.18, 0.18, 0.47];
-        let led_z = 0.212_f32;
-
-        // 7-segment bitmask: bit 0=top, 1=top-right, 2=bot-right, 3=bottom, 4=bot-left, 5=top-left, 6=mid
+        let digits = [now.hour() / 10, now.hour() % 10, now.minute() / 10, now.minute() % 10];
+        let xs = [-0.46_f32, -0.20, 0.20, 0.46];
+        let led_z = 0.239_f32;
         const SEG_MASK: [u8; 10] = [
-            0b0111111, // 0
-            0b0000110, // 1
-            0b1011011, // 2
-            0b1001111, // 3
-            0b1100110, // 4
-            0b1101101, // 5
-            0b1111101, // 6
-            0b0000111, // 7
-            0b1111111, // 8
-            0b1101111, // 9
+            0b0111111, 0b0000110, 0b1011011, 0b1001111, 0b1100110,
+            0b1101101, 0b1111101, 0b0000111, 0b1111111, 0b1101111,
+        ];
+        let dw = 0.20_f32;
+        let dh = 0.42_f32;
+        let th = 0.044_f32;
+        let segs = [
+            (0.0, dh * 0.5, dw, th),
+            (dw * 0.5, dh * 0.25, th, dh * 0.46),
+            (dw * 0.5, -dh * 0.25, th, dh * 0.46),
+            (0.0, -dh * 0.5, dw, th),
+            (-dw * 0.5, -dh * 0.25, th, dh * 0.46),
+            (-dw * 0.5, dh * 0.25, th, dh * 0.46),
+            (0.0, 0.0, dw, th),
         ];
 
-        let led_col = [1.0, 0.90, 0.72];
-        let led_em_on = [2.2, 1.55, 0.85];  // Warm amber-white big LED digits with HDR Bloom!
-        let led_em_off = [0.015, 0.015, 0.018];
-
-        let dw = 0.18_f32;
-        let dh = 0.38_f32;
-        let th = 0.036_f32;
-
-        for (d_idx, &dig) in digits.iter().enumerate() {
-            let mask = SEG_MASK[(dig % 10) as usize];
-            let ox = xs[d_idx];
-            // (local_x, local_y, sx, sy) for segments 0..7
-            let segs = [
-                (0.0,        dh * 0.5,  dw, th),        // 0: top
-                (dw * 0.5,   dh * 0.25, th, dh * 0.46), // 1: top-right
-                (dw * 0.5,  -dh * 0.25, th, dh * 0.46), // 2: bot-right
-                (0.0,       -dh * 0.5,  dw, th),        // 3: bottom
-                (-dw * 0.5, -dh * 0.25, th, dh * 0.46), // 4: bot-left
-                (-dw * 0.5,  dh * 0.25, th, dh * 0.46), // 5: top-left
-                (0.0,        0.0,       dw, th),        // 6: middle
-            ];
-            for (bit, &(sx, sy, w, h_seg)) in segs.iter().enumerate() {
-                let on = (mask & (1 << bit)) != 0;
-                if !on {
-                    continue;
-                }
+        // Only active segments glow, keeping each digit edge sharp.
+        for (digit_idx, &digit) in digits.iter().enumerate() {
+            let mask = SEG_MASK[digit as usize];
+            for (bit, &(sx, sy, w, h)) in segs.iter().enumerate() {
+                let on = mask & (1 << bit) != 0;
+                if !on { continue; }
                 self.boxes.push(InstanceRaw::from_quat(
-                    center + q * Vec3::new(ox + sx, sy, led_z),
-                    q,
-                    Vec3::new(w, h_seg, 0.016),
-                    led_col,
-                    led_col,
-                    if on { led_em_on } else { led_em_off },
-                    0.05,
-                    0.2,
-                    0.0,
-                    0,
-                    0.0,
+                    center + q * Vec3::new(xs[digit_idx] + sx, sy, led_z), q,
+                    Vec3::new(w, h, 0.014), glow, glow,
+                    [0.0; 3],
+                    0.08, 0.18, 0.0, 0, 0.0,
                 ));
             }
         }
-
-        // Pulsing LED colon dots `:`
-        if blink == 1 {
-            for cy in [-0.085_f32, 0.085] {
-                self.boxes.push(InstanceRaw::from_quat(
-                    center + q * Vec3::new(0.0, cy, led_z),
-                    q,
-                    Vec3::new(0.040, 0.040, 0.016),
-                    led_col,
-                    led_col,
-                    led_em_on,
-                    0.05,
-                    0.2,
-                    0.0,
-                    0,
-                    0.0,
-                ));
-            }
+        // Center colon, softly pulsing once per second.
+        for cy in [-0.085_f32, 0.085] {
+            let dot = if now.second() % 2 == 0 { glow } else { [0.28, 0.30, 0.34] };
+            self.boxes.push(InstanceRaw::from_quat(
+                center + q * Vec3::new(0.0, cy, led_z), q,
+                Vec3::new(0.036, 0.036, 0.014), dot, dot,
+                [0.0; 3], 0.08, 0.18, 0.0, 0, 0.0,
+            ));
         }
     }
 
     /// Build a Classic Polaroid Instant Photo Standing Frame just to the left of the Clock!
-    fn build_polaroid_frame(&mut self, wood1: [f32; 3], wood2: [f32; 3], hover: bool) {
-        let base = POLAROID_POS;
+    fn build_polaroid_frame(&mut self, wood1: [f32; 3], wood2: [f32; 3], base: Vec3, hover: bool) {
         let q = Quat::from_euler(glam::EulerRot::YXZ, -0.16, -0.15, 0.0);
 
         // Minimalist slotted walnut wood card stand resting on desk
@@ -1087,29 +1064,17 @@ impl DeskRenderer {
         ));
 
         // 6. Steerable Pixar Luxo Jr. Lamp (Natural Light)
-        let (bulb_pos, aim_dir) = self.build_pixar_luxo_lamp(info.lamp_on, info.lamp_aim, info.lamp_hover);
-
-        // 7. Ceramic Coffee Mug (Left foreground)
-        let mx = -5.15;
-        let mz = 1.15;
-        self.mugs.push(InstanceRaw::new(
-            Vec3::new(mx, 0.36, mz), Vec3::new(0.0, -0.42, 0.0), Vec3::new(0.72, 0.72, 0.72),
-            [0.84, 0.80, 0.74], [0.84, 0.80, 0.74], [0.0; 3], 0.04, 0.18, 0.90, 0, 0.0,
-        ));
-        self.cyls.push(InstanceRaw::new(
-            Vec3::new(mx, 0.56, mz), Vec3::ZERO, Vec3::new(0.54, 0.04, 0.54),
-            [0.07, 0.038, 0.018], [0.07, 0.038, 0.018], [0.0; 3], 0.15, 0.06, 0.98, 0, 0.0,
-        ));
+        let (bulb_pos, aim_dir) = self.build_pixar_luxo_lamp(info.lamp_on, info.lamp_aim, info.lamp_base_pos, info.lamp_hover);
 
         // 8. POLAROID PHOTO FRAME (Just to the left of the Big-Digit Clock!)
-        self.build_polaroid_frame(wood1, wood2, info.polaroid_hover);
+        self.build_polaroid_frame(wood1, wood2, info.polaroid_pos, info.polaroid_hover);
 
         // 9. BIG-DIGIT 3D LED DIGITAL DESK CLOCK
-        self.build_big_digit_led_clock(wood1, wood2);
+        self.build_big_digit_led_clock(info.clock_pos);
 
         // 10. OPEN-TOP WIRE-MESH METAL TRASH BIN (无盖金属网格笔筒废纸篓, mat_type = 8!)
-        let tx = TRASH_POS.x;
-        let tz = TRASH_POS.z;
+        let tx = info.trash_pos.x;
+        let tz = info.trash_pos.z;
         let bin_col = if info.drag_over_trash {
             [0.72, 0.18, 0.20]
         } else {

@@ -23,13 +23,13 @@ pub struct StudioCamera {
 impl StudioCamera {
     pub fn new() -> Self {
         let mut cam = Self {
-            eye: Vec3::new(0.0, 4.05, 8.15),
-            target_eye: Vec3::new(0.0, 4.05, 8.15),
-            look_at: Vec3::new(0.0, 1.92, -1.35),
-            target_look_at: Vec3::new(0.0, 1.92, -1.35),
+            eye: Vec3::new(0.0, 4.4, 11.2),
+            target_eye: Vec3::new(0.0, 4.4, 11.2),
+            look_at: Vec3::new(0.0, 0.65, -0.15),
+            target_look_at: Vec3::new(0.0, 0.65, -0.15),
             zoom_offset: 0.0,
             target_zoom_offset: 0.0,
-            fov_y: 41.0_f32.to_radians(),
+            fov_y: 48.0_f32.to_radians(),
             preset: CameraPreset::Overview,
         };
         cam.set_preset(CameraPreset::Overview);
@@ -44,8 +44,8 @@ impl StudioCamera {
         match preset {
             // Fixed ergonomic architectural composition showing full desk + all 3 wall shelves
             CameraPreset::Overview => {
-                self.target_eye = Vec3::new(0.0, 4.05, 8.15);
-                self.target_look_at = Vec3::new(0.0, 1.92, -1.35);
+                self.target_eye = Vec3::new(0.0, 4.4, 11.2);
+                self.target_look_at = Vec3::new(0.0, 0.65, -0.15);
             }
             // Closer eye-level focus on the 3 wall-mounted folder shelves
             CameraPreset::Shelves => {

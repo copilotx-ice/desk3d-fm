@@ -224,16 +224,18 @@ fn sample_shadow_poisson(world_pos: vec3<f32>, N: vec3<f32>, L: vec3<f32>, frag_
     let sa = sin(ang);
     let rot = mat2x2<f32>(ca, -sa, sa, ca);
 
-    let radius = 2.6 / 2048.0;
+    let radius = 2.6 / 1024.0;
     let slope_bias = max(0.0022 * (1.0 - dot(N, L)), 0.0007);
     let depth = ndc.z - slope_bias;
 
     var sum: f32 = 0.0;
-    for (var i = 0; i < 16; i++) {
+    // Four well-spaced taps keep the soft shadow while cutting fragment cost
+    // substantially during full-screen movement and lamp steering.
+    for (var i = 0; i < 4; i++) {
         let off = (rot * POISSON16[i]) * radius;
         sum += textureSampleCompare(shadow_map, shadow_sampler, uv + off, depth);
     }
-    return sum / 16.0;
+    return sum / 4.0;
 }
 
 fn compute_crevice_ao(wp: vec3<f32>, N: vec3<f32>) -> f32 {

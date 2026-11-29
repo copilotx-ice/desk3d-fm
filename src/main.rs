@@ -34,6 +34,28 @@ enum InteractiveProp {
     LampShade,
     LampBaseSwitch,
     Polaroid,
+    Clock,
+    TrashBin,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct SavedDeskProps { lamp: [f32; 3], clock: [f32; 3], photo: [f32; 3], trash: [f32; 3] }
+
+fn desk_props_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|p| p.join("desk3d-fm").join("desk_props.json"))
+}
+
+fn load_desk_props() -> Option<SavedDeskProps> {
+    let path = desk_props_path()?;
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+#[derive(Clone, Copy)]
+struct PropDrag {
+    prop: InteractiveProp,
+    start_px: Vec2,
+    offset: Vec2,
+    moved: bool,
 }
 
 fn polaroid_config_path() -> Option<PathBuf> {
@@ -163,6 +185,11 @@ struct GpuApp {
     target_room_light: f32,
     lamp_aim: Vec3,
     target_lamp_aim: Vec3,
+    lamp_base_pos: Vec3,
+    clock_pos: Vec3,
+    polaroid_pos: Vec3,
+    trash_pos: Vec3,
+    prop_drag: Option<PropDrag>,
     dragging_lamp: bool,
     lamp_drag_start_px: Vec2,
     lamp_drag_moved: bool,
@@ -261,6 +288,7 @@ impl GpuApp {
 
         let fs = FsEngine::new();
         let default_aim = Vec3::new(-0.35, 0.0, 0.25);
+        let saved_props = load_desk_props();
         let mut app = Self {
             window,
             surface,
@@ -283,6 +311,11 @@ impl GpuApp {
             target_room_light: 1.0,
             lamp_aim: default_aim,
             target_lamp_aim: default_aim,
+            lamp_base_pos: saved_props.as_ref().map(|p| Vec3::from_array(p.lamp)).unwrap_or(LAMP_BASE_POS),
+            clock_pos: saved_props.as_ref().map(|p| Vec3::from_array(p.clock)).unwrap_or(Vec3::new(5.05, 0.36, -1.55)),
+            polaroid_pos: saved_props.as_ref().map(|p| Vec3::from_array(p.photo)).unwrap_or(POLAROID_POS),
+            trash_pos: saved_props.as_ref().map(|p| Vec3::from_array(p.trash)).unwrap_or(TRASH_POS),
+            prop_drag: None,
             dragging_lamp: false,
             lamp_drag_start_px: Vec2::ZERO,
             lamp_drag_moved: false,
@@ -357,8 +390,9 @@ impl GpuApp {
     /// right-wall global light switch, Pixar lamp shade (drag to aim!), lamp base switch, and Polaroid frame.
     fn pick_prop(&self, screen_pos: Vec2) -> Option<InteractiveProp> {
         let (ro, rd) = self.camera.screen_ray(screen_pos, self.logical_size());
-        let aim_dir = (self.lamp_aim - LAMP_WRIST_POS).normalize_or_zero();
-        let shade_center = LAMP_WRIST_POS + aim_dir * 0.42;
+        let wrist = self.lamp_base_pos + (LAMP_WRIST_POS - LAMP_BASE_POS);
+        let aim_dir = (self.lamp_aim - wrist).normalize_or_zero();
+        let shade_center = wrist + aim_dir * 0.42;
 
         let boxes = [
             (
@@ -373,14 +407,16 @@ impl GpuApp {
             ),
             (
                 InteractiveProp::LampBaseSwitch,
-                LAMP_BASE_POS - Vec3::new(0.62, 0.05, 0.62),
-                LAMP_BASE_POS + Vec3::new(0.62, 0.28, 0.62),
+                self.lamp_base_pos - Vec3::new(0.62, 0.05, 0.62),
+                self.lamp_base_pos + Vec3::new(0.62, 0.28, 0.62),
             ),
             (
                 InteractiveProp::Polaroid,
-                POLAROID_POS + Vec3::new(-0.56, 0.0, -0.28),
-                POLAROID_POS + Vec3::new(0.56, 1.32, 0.28),
+                self.polaroid_pos + Vec3::new(-0.56, 0.0, -0.28),
+                self.polaroid_pos + Vec3::new(0.56, 1.32, 0.28),
             ),
+            (InteractiveProp::Clock, self.clock_pos - Vec3::new(0.85, 0.08, 0.30), self.clock_pos + Vec3::new(0.85, 0.85, 0.30)),
+            (InteractiveProp::TrashBin, self.trash_pos - Vec3::new(0.55, 0.0, 0.55), self.trash_pos + Vec3::new(0.55, 1.0, 0.55)),
         ];
 
         let mut best: Option<(InteractiveProp, f32)> = None;
@@ -401,6 +437,17 @@ impl GpuApp {
         } else {
             "皮克斯台灯已关闭"
         });
+    }
+
+    fn save_desk_props(&self) {
+        if let Some(path) = desk_props_path() {
+            if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+            let saved = SavedDeskProps {
+                lamp: self.lamp_base_pos.to_array(), clock: self.clock_pos.to_array(),
+                photo: self.polaroid_pos.to_array(), trash: self.trash_pos.to_array(),
+            };
+            if let Ok(bytes) = serde_json::to_vec(&saved) { let _ = std::fs::write(path, bytes); }
+        }
     }
 
     fn toggle_room_light(&mut self) {
@@ -567,7 +614,12 @@ impl GpuApp {
                     return;
                 }
                 InteractiveProp::LampBaseSwitch => {
-                    self.toggle_lamp();
+                    if let Some(pt) = self.camera.screen_to_desk_plane(self.cursor_logical, self.logical_size()) {
+                        self.prop_drag = Some(PropDrag {
+                            prop, start_px: self.cursor_logical,
+                            offset: Vec2::new(self.lamp_base_pos.x - pt.x, self.lamp_base_pos.z - pt.z), moved: false,
+                        });
+                    }
                     return;
                 }
                 InteractiveProp::LampShade => {
@@ -578,7 +630,23 @@ impl GpuApp {
                     return;
                 }
                 InteractiveProp::Polaroid => {
-                    self.spawn_photo_picker();
+                    if let Some(pt) = self.camera.screen_to_desk_plane(self.cursor_logical, self.logical_size()) {
+                        self.prop_drag = Some(PropDrag {
+                            prop, start_px: self.cursor_logical,
+                            offset: Vec2::new(self.polaroid_pos.x - pt.x, self.polaroid_pos.z - pt.z), moved: false,
+                        });
+                    }
+                    return;
+                }
+                InteractiveProp::Clock | InteractiveProp::TrashBin => {
+                    if let Some(pt) = self.camera.screen_to_desk_plane(self.cursor_logical, self.logical_size()) {
+                        let origin = if prop == InteractiveProp::Clock { self.clock_pos } else { self.trash_pos };
+                        self.prop_drag = Some(PropDrag {
+                            prop, start_px: self.cursor_logical,
+                            offset: Vec2::new(origin.x - pt.x, origin.z - pt.z), moved: false,
+                        });
+                    }
+                    self.window.set_cursor(CursorIcon::Grabbing);
                     return;
                 }
             }
@@ -628,6 +696,31 @@ impl GpuApp {
 
     fn handle_pointer_move(&mut self, pos_logical: Vec2) {
         self.cursor_logical = pos_logical;
+
+        if let Some(mut drag) = self.prop_drag.take() {
+            if (pos_logical - drag.start_px).length() > 5.0 { drag.moved = true; }
+            if drag.moved {
+                if let Some(pt) = self.camera.screen_to_desk_plane(pos_logical, self.logical_size()) {
+                    let nx = (pt.x + drag.offset.x).clamp(-5.0, 5.0);
+                    let nz = (pt.z + drag.offset.y).clamp(-2.5, 2.35);
+                    let next = Vec3::new(nx, 0.0, nz);
+                    match drag.prop {
+                        InteractiveProp::LampBaseSwitch => {
+                            let delta = next - self.lamp_base_pos;
+                            self.lamp_base_pos = next;
+                            self.lamp_aim += delta;
+                            self.target_lamp_aim += delta;
+                        }
+                        InteractiveProp::Clock => self.clock_pos = Vec3::new(nx, 0.36, nz),
+                        InteractiveProp::Polaroid => self.polaroid_pos = next,
+                        InteractiveProp::TrashBin => self.trash_pos = next,
+                        _ => {}
+                    }
+                }
+            }
+            self.prop_drag = Some(drag);
+            return;
+        }
 
         // Dragging the Pixar Luxo lamp shade steers the natural-light spotlight across the desk in real time!
         if self.dragging_lamp {
@@ -685,7 +778,7 @@ impl GpuApp {
                     d.last_x = nx;
                     d.last_z = nz;
                     d.over_folder_id = None;
-                    d.over_trash = Vec2::new(nx - TRASH_POS.x, nz - TRASH_POS.z).length() < 1.05;
+                    d.over_trash = Vec2::new(nx - self.trash_pos.x, nz - self.trash_pos.z).length() < 1.05;
                 }
             }
             self.drag_obj = Some(d);
@@ -701,6 +794,7 @@ impl GpuApp {
             self.hovered_id = None;
             self.window.set_cursor(match p {
                 InteractiveProp::LampShade => CursorIcon::Grab,
+                InteractiveProp::Clock | InteractiveProp::TrashBin => CursorIcon::Grab,
                 InteractiveProp::WallSwitch | InteractiveProp::LampBaseSwitch | InteractiveProp::Polaroid => {
                     CursorIcon::Pointer
                 }
@@ -723,6 +817,15 @@ impl GpuApp {
             self.dragging_lamp = false;
             if !self.lamp_drag_moved {
                 self.toggle_lamp();
+            }
+            return;
+        }
+        if let Some(drag) = self.prop_drag.take() {
+            self.window.set_cursor(CursorIcon::Default);
+            if drag.moved { self.save_desk_props(); }
+            if !drag.moved {
+                if drag.prop == InteractiveProp::Polaroid { self.spawn_photo_picker(); }
+                if drag.prop == InteractiveProp::LampBaseSwitch { self.toggle_lamp(); }
             }
             return;
         }
@@ -867,8 +970,15 @@ impl GpuApp {
             } else {
                 let hover_lift: f32 = if !is_drag && is_hover { 0.06 } else { 0.0 };
                 let sel_lift: f32 = if !is_drag && is_sel { 0.10 } else { 0.0 };
-                item.x += (item.tx - item.x) * (1.0 - (-16.0 * dt).exp());
-                item.z += (item.tz - item.z) * (1.0 - (-16.0 * dt).exp());
+                // Track the pointer directly while held; easing here made dragged
+                // desktop items visibly trail behind the cursor on busy GPUs.
+                if is_drag {
+                    item.x = item.tx;
+                    item.z = item.tz;
+                } else {
+                    item.x += (item.tx - item.x) * (1.0 - (-16.0 * dt).exp());
+                    item.z += (item.tz - item.z) * (1.0 - (-16.0 * dt).exp());
+                }
                 let target_y = item.ty + hover_lift.max(sel_lift);
                 item.y += (target_y - item.y) * (1.0 - (-14.0 * dt).exp());
                 if !is_drag {
@@ -904,6 +1014,10 @@ impl GpuApp {
             lamp_on: self.lamp_on,
             room_light_on: self.room_light_on,
             lamp_aim: self.lamp_aim,
+            lamp_base_pos: self.lamp_base_pos,
+            clock_pos: self.clock_pos,
+            polaroid_pos: self.polaroid_pos,
+            trash_pos: self.trash_pos,
             lamp_hover: self.lamp_hover,
             switch_hover: self.switch_hover,
             polaroid_hover: self.polaroid_hover,
