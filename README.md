@@ -1,26 +1,28 @@
 # DESK // OS 3D
 
-基于 **纯 Rust + `wgpu`（Metal / DirectX 12 / Vulkan）** 打造的跨平台 3D 实景书桌文件管理器与动态交互桌面。
+基于 **纯 Rust + `wgpu`（Metal / DirectX 12 / Vulkan）** 打造的**系统级 3D 实景书桌桌面**与文件管理器。
 
-## 核心亮点
+## 系统级桌面体验（不是打开一个普通窗口！）
 
-- **真实感 PBR 与光学辉光管线**：Cook-Torrance GGX PBR + 工作室 HDR 环境反射（IBL）+ 16 点旋转泊松盘软阴影（2048×2048）+ 角落环境光遮蔽（AO）+ 4x MSAA `Rgba16Float` 离屏分离 Bloom + ACES 电影级色调映射。
-- **靠墙 3 层书架工作台**：书桌靠实木声学格栅背景墙摆放，所有文件夹化作**曲面精装书脊档案盒**按行陈列在 3 层带暖光灯带的壁挂架上，**文件夹名直接竖排印在书脊铭牌上**；桌面清爽留给当前目录里的实体文件（文档、代码卡、立式相框、AI 模型核、封存箱）。
-- **一键嵌入系统桌面**：支持点击右上角「`嵌入桌面`」或使用 `--desktop` 启动参数，在 macOS 上直接嵌入系统桌面层（所有普通应用窗口均浮于其上，桌面本身即可直接点击书脊与拖拽归档）。
-- **真实本地文件系统**：支持双击进入真实目录/调用系统默认程序打开文件、将桌面文件拖至墙上书脊移动归档、拖入右下角 3D 废纸篓安全移入系统废纸篓，并自动持久化桌面摆放位置。
+- **macOS**：安装为 `/Applications/DESK-3D.app`（`LSUIElement = true` 隐藏 Dock 与 `⌘+Tab`）+ `LaunchAgent` 开机自启，直接常驻系统桌面层（`kCGDesktopIconWindowLevel + 1`），所有普通应用窗口均浮于其上，桌面本身即可点击书脊与拖拽归档。
+- **Windows**：无控制台黑框、通过 Win32 `WS_EX_TOOLWINDOW`（隐藏任务栏与 Alt+Tab）+ `HWND_BOTTOM` 置底挂载桌面层 + 注册表开机自启。
+- **极简隐身控制**：平时桌面 98% 纯净无遮挡，仅右上角保留一个极小「`✦ 3D 书桌`」折叠胶囊（点开可切换材质、暖光/日光、视角、整理书桌或退出服务）。
 
-## 跨平台下载（GitHub Actions 自动构建）
+## 视觉与光影管线
 
-每次推送 `main` 分支或 `v*` 标签，GitHub Actions 会自动编译打包：
-- **Windows x64**：`DESK-3D-Windows-x64.zip`（内含无控制台黑框的 `DESK-3D.exe`）
-- **macOS Universal（Apple Silicon + Intel）**：`DESK-3D-macOS-Universal.zip`（内含 `DESK-3D.app`）
+- **Cook-Torrance GGX PBR** + 解析式工作室 **HDR 环境反射（IBL）**
+- **2048×2048 16 点旋转泊松盘软阴影** + 角落环境光遮蔽（AO）
+- **4x MSAA `Rgba16Float` 线性 HDR + 半分辨率高斯分离 Bloom** + ACES 电影级色调映射
+- **30 条实木声学格栅背景墙** + 3 层内置暖光灯带壁挂架 + 曲面精装书脊文件夹（书脊竖排印名）
 
-在仓库的 **Actions** 或 **Releases** 页面即可直接下载。
+## 安装与卸载（从 GitHub Releases / Actions 下载）
 
-## 本地编译运行
+### macOS（Apple Silicon + Intel 通用版）
+1. 解压 `DESK-3D-macOS-Universal.zip`
+2. 双击 **`安装为系统桌面.command`**（安装到 `/Applications/DESK-3D.app` 并配置开机自启）
+3. 如需恢复原桌面，双击 **`卸载恢复原桌面.command`**
 
-```bash
-cargo run --release
-# 或者以桌面嵌入式启动：
-cargo run --release -- --desktop
-```
+### Windows x64
+1. 解压 `DESK-3D-Windows-x64.zip`
+2. 双击 **`安装为系统桌面.bat`**（静默常驻桌面层并配置开机自启）
+3. 如需恢复原桌面，双击 **`卸载恢复原桌面.bat`**

@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build-windows:
-    name: Windows x64 (.exe)
+    name: Windows x64 System Desktop
     runs-on: windows-latest
     steps:
       - name: Checkout
@@ -28,11 +28,13 @@ jobs:
       - name: Build Windows Release
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Package Windows Zip
+      - name: Package Windows System Installer Zip
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist/DESK-3D-Windows-x64 | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/desk3d-fm.exe dist/DESK-3D-Windows-x64/DESK-3D.exe
+          Copy-Item scripts/install_windows.bat dist/DESK-3D-Windows-x64/安装为系统桌面.bat
+          Copy-Item scripts/uninstall_windows.bat dist/DESK-3D-Windows-x64/卸载恢复原桌面.bat
           Copy-Item README.md dist/DESK-3D-Windows-x64/README.md
           Compress-Archive -Path dist/DESK-3D-Windows-x64/* -DestinationPath dist/DESK-3D-Windows-x64.zip -Force
 
@@ -43,7 +45,7 @@ jobs:
           path: dist/DESK-3D-Windows-x64.zip
 
   build-macos:
-    name: macOS Universal (.app)
+    name: macOS Universal System Desktop (.app)
     runs-on: macos-latest
     steps:
       - name: Checkout
@@ -62,15 +64,15 @@ jobs:
           cargo build --release --target aarch64-apple-darwin
           cargo build --release --target x86_64-apple-darwin
 
-      - name: Create Universal macOS .app Bundle
+      - name: Package macOS Universal System Desktop Bundle
         run: |
-          mkdir -p dist/DESK-3D.app/Contents/MacOS
+          mkdir -p dist/pkg/DESK-3D.app/Contents/MacOS
           lipo -create \
             target/aarch64-apple-darwin/release/desk3d-fm \
             target/x86_64-apple-darwin/release/desk3d-fm \
-            -output dist/DESK-3D.app/Contents/MacOS/desk3d-fm
-          chmod +x dist/DESK-3D.app/Contents/MacOS/desk3d-fm
-          cat > dist/DESK-3D.app/Contents/Info.plist << 'EOF'
+            -output dist/pkg/DESK-3D.app/Contents/MacOS/desk3d-fm
+          chmod +x dist/pkg/DESK-3D.app/Contents/MacOS/desk3d-fm
+          cat > dist/pkg/DESK-3D.app/Contents/Info.plist << 'EOF'
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -82,13 +84,15 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>com.leeice1989.desk3d-fm</string>
             <key>CFBundleVersion</key>
-            <string>0.2.0</string>
+            <string>0.3.0</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.2.0</string>
+            <string>0.3.0</string>
             <key>CFBundleExecutable</key>
             <string>desk3d-fm</string>
             <key>CFBundlePackageType</key>
             <string>APPL</string>
+            <key>LSUIElement</key>
+            <true/>
             <key>NSHighResolutionCapable</key>
             <true/>
             <key>LSMinimumSystemVersion</key>
@@ -96,7 +100,11 @@ jobs:
           </dict>
           </plist>
           EOF
-          cd dist && zip -r -y DESK-3D-macOS-Universal.zip DESK-3D.app
+          cp scripts/install_macos.command dist/pkg/安装为系统桌面.command
+          cp scripts/uninstall_macos.command dist/pkg/卸载恢复原桌面.command
+          chmod +x dist/pkg/*.command
+          cp README.md dist/pkg/README.md
+          cd dist/pkg && zip -r -y ../DESK-3D-macOS-Universal.zip .
 
       - name: Upload macOS Artifact
         uses: actions/upload-artifact@v4

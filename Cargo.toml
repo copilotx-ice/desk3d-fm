@@ -1,8 +1,8 @@
 [package]
 name = "desk3d-fm"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
-description = "DESK // OS 3D — Cross-platform Rust + wgpu Photorealistic 3D Study Desk File Manager & Live Desktop"
+description = "DESK // OS 3D — Cross-platform Rust + wgpu System-Level 3D Study Desk Desktop"
 
 [dependencies]
 winit = "0.30"
@@ -23,6 +23,9 @@ raw-window-handle = "0.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [profile.release]
 opt-level = 3

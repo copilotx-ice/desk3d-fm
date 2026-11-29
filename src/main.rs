@@ -55,6 +55,8 @@ struct GpuApp {
     lamp_on: f32,
     target_lamp: f32,
     desktop_mode: bool,
+    menu_open: bool,
+    should_quit: bool,
     search_query: String,
 
     cursor_logical: Vec2,
@@ -132,10 +134,13 @@ impl GpuApp {
 
         let fs = FsEngine::new();
         let items = fs.scan_current(true).unwrap_or_default();
-        let start_as_desktop = std::env::args().any(|a| a == "--desktop");
-        if start_as_desktop {
+        // System-level Desktop Layer by default! Pass --window only for normal window debugging.
+        let desktop_mode = !std::env::args().any(|a| a == "--window");
+        if desktop_mode {
+            desktop_mode::configure_process_as_system_agent();
             let _ = desktop_mode::set_desktop_embedded_mode(&window, true);
         }
+        window.set_visible(true);
 
         Self {
             window,
@@ -153,7 +158,9 @@ impl GpuApp {
             material: DeskMaterial::Walnut,
             lamp_on: 1.0,
             target_lamp: 1.0,
-            desktop_mode: start_as_desktop,
+            desktop_mode,
+            menu_open: false,
+            should_quit: false,
             search_query: String::new(),
             cursor_logical: Vec2::ZERO,
             hovered_id: None,
@@ -311,6 +318,7 @@ impl GpuApp {
                     }
                 }
                 UiAction::ClearSelection => self.selected_id = None,
+                UiAction::QuitApp => self.should_quit = true,
             }
         }
     }
@@ -594,6 +602,7 @@ impl GpuApp {
                 self.material,
                 self.target_lamp > 0.5,
                 self.desktop_mode,
+                &mut self.menu_open,
                 &mut self.search_query,
                 toast_str,
             );
@@ -656,8 +665,11 @@ struct AppRunner {
 impl ApplicationHandler for AppRunner {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.app.is_none() {
+            let windowed = std::env::args().any(|a| a == "--window");
             let attrs = Window::default_attributes()
-                .with_title("DESK // OS 3D — 靠墙书架 3D 书桌文件管理器")
+                .with_title("DESK // OS 3D")
+                .with_decorations(windowed)
+                .with_visible(false)
                 .with_inner_size(LogicalSize::new(1360.0, 860.0));
             let win = Arc::new(event_loop.create_window(attrs).expect("create window"));
             self.app = Some(GpuApp::new(win));
@@ -686,7 +698,10 @@ impl ApplicationHandler for AppRunner {
             WindowEvent::MouseInput { state, button, .. } => {
                 if !app.egui_ctx.wants_pointer_input() {
                     match state {
-                        ElementState::Pressed => app.handle_pointer_down(button),
+                        ElementState::Pressed => {
+                            app.handle_pointer_down(button);
+                            desktop_mode::enforce_desktop_z_order(&app.window, app.desktop_mode);
+                        }
                         ElementState::Released => app.handle_pointer_up(),
                     }
                 } else if state == ElementState::Released {
@@ -718,6 +733,9 @@ impl ApplicationHandler for AppRunner {
             }
             WindowEvent::RedrawRequested => {
                 app.update_and_render();
+                if app.should_quit {
+                    event_loop.exit();
+                }
             }
             _ => {}
         }

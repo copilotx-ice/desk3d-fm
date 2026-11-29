@@ -22,6 +22,7 @@ pub enum UiAction {
     OpenSelected,
     TrashSelected,
     ClearSelection,
+    QuitApp,
 }
 
 pub fn install_cjk_fonts(ctx: &egui::Context) {
@@ -62,13 +63,13 @@ pub fn install_cjk_fonts(ctx: &egui::Context) {
 pub fn configure_style(ctx: &egui::Context) {
     let mut style = (*ctx.style()).clone();
     style.visuals = egui::Visuals::dark();
-    style.visuals.window_fill = Color32::from_rgba_unmultiplied(16, 15, 14, 210);
+    style.visuals.window_fill = Color32::from_rgba_unmultiplied(16, 15, 14, 215);
     style.visuals.panel_fill = Color32::TRANSPARENT;
-    style.visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(28, 27, 26, 190);
+    style.visuals.widgets.inactive.bg_fill = Color32::from_rgba_unmultiplied(28, 27, 26, 185);
     style.visuals.widgets.inactive.corner_radius = CornerRadius::same(10);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(54, 50, 46, 220);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_rgba_unmultiplied(54, 50, 46, 225);
     style.visuals.widgets.hovered.corner_radius = CornerRadius::same(10);
-    style.visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(220, 155, 58, 110);
+    style.visuals.widgets.active.bg_fill = Color32::from_rgba_unmultiplied(220, 155, 58, 120);
     style.visuals.widgets.active.corner_radius = CornerRadius::same(10);
     ctx.set_style(style);
 }
@@ -87,6 +88,7 @@ pub fn draw_hud(
     material: DeskMaterial,
     lamp_on: bool,
     desktop_mode: bool,
+    menu_open: &mut bool,
     search_query: &mut String,
     toast: Option<&str>,
 ) -> Vec<UiAction> {
@@ -94,8 +96,7 @@ pub fn draw_hud(
     let painter = ctx.layer_painter(egui::LayerId::background());
     let query_low = search_query.trim().to_lowercase();
 
-    // 1. Project Folder Names DIRECTLY ONTO EACH BINDER'S PHYSICAL SPINE (书脊竖排文字)
-    //    and Desk File Labels cleanly above each file on the desk mat!
+    // 1. 3D Projected Vertical Spine Typography on Wall-Shelf Folders & Clean Desk File Labels
     for item in items {
         let is_hot = hovered_id == Some(item.id.as_str())
             || selected_id == Some(item.id.as_str())
@@ -105,8 +106,7 @@ pub fn draw_hud(
         let dim = !query_low.is_empty() && !item.name.to_lowercase().contains(&query_low);
 
         if item.kind == FileKind::Dir {
-            // Project top and bottom of the cream parchment spine label plate on front (+Z) of binder!
-            let front_z = item.z + BINDER_D * 0.5 + 0.024;
+            let front_z = item.z + BINDER_D * 0.5 + 0.022;
             let top_w = Vec3::new(item.x, item.base_y + item.y + BINDER_H * 0.87, front_z);
             let bot_w = Vec3::new(item.x, item.base_y + item.y + BINDER_H * 0.28, front_z);
             let (Some((top_s, _)), Some((bot_s, _))) = (
@@ -121,7 +121,6 @@ pub fn draw_hud(
                 continue;
             }
 
-            // Stack characters vertically straight down the physical book spine!
             let chars: Vec<char> = item.name.chars().collect();
             let max_chars = ((plate_h / 11.5).floor() as usize).clamp(3, 8);
             let mut display_chars: Vec<char> = chars.into_iter().take(max_chars).collect();
@@ -139,9 +138,9 @@ pub fn draw_hud(
             let ink_col = if dim {
                 Color32::from_rgba_unmultiplied(40, 34, 28, 75)
             } else if is_hot {
-                Color32::from_rgb(18, 14, 10)
+                Color32::from_rgb(16, 12, 8)
             } else {
-                Color32::from_rgb(36, 30, 24)
+                Color32::from_rgb(34, 28, 22)
             };
 
             for (ci, ch) in display_chars.iter().enumerate() {
@@ -154,7 +153,6 @@ pub fn draw_hud(
                 );
             }
 
-            // On hover or drag-over, show full name & count quietly just above the binder top
             if is_hot && !dim {
                 let tip_w = Vec3::new(item.x, item.base_y + item.y + BINDER_H + 0.14, front_z);
                 if let Some((tp, _)) = camera.project_to_screen(tip_w, logical_size) {
@@ -185,7 +183,6 @@ pub fn draw_hud(
             continue;
         }
 
-        // Desk Files (floating cleanly above each physical file on the desk mat)
         if dim {
             continue;
         }
@@ -225,14 +222,14 @@ pub fn draw_hud(
             (ac[2] * 255.0) as u8,
         );
         let bg = if is_hot {
-            Color32::from_rgba_unmultiplied(18, 17, 16, 228)
+            Color32::from_rgba_unmultiplied(18, 17, 16, 225)
         } else {
-            Color32::from_rgba_unmultiplied(15, 14, 13, 178)
+            Color32::from_rgba_unmultiplied(15, 14, 13, 165)
         };
         let border = if is_hot {
             Stroke::new(1.2_f32, accent)
         } else {
-            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 36))
+            Stroke::new(0.8_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 34))
         };
 
         painter.rect(rect, CornerRadius::same(7), bg, border, egui::StrokeKind::Outside);
@@ -261,7 +258,7 @@ pub fn draw_hud(
         let (txt, col) = if drag_over_trash {
             ("松手移入废纸篓", Color32::from_rgb(255, 130, 140))
         } else {
-            ("废纸篓", Color32::from_rgba_unmultiplied(210, 205, 198, 190))
+            ("废纸篓", Color32::from_rgba_unmultiplied(210, 205, 198, 185))
         };
         painter.text(
             Pos2::new(tr_pos.x, tr_pos.y),
@@ -272,132 +269,170 @@ pub fn draw_hud(
         );
     }
 
-    // 2. Top-Left Minimalist Location & Quick Sector Pill (clears macOS Menu Bar when embedded!)
+    // 2. Ultra-Clean Desktop Mode Top Navigation (only shows back pill when inside a subfolder!)
     let top_y = if desktop_mode { 38.0 } else { 14.0 };
-    egui::Area::new(egui::Id::new("top_left_bar"))
-        .fixed_pos(Pos2::new(14.0, top_y))
-        .show(ctx, |ui| {
-            glass_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    ui.colored_label(Color32::from_rgb(251, 191, 36), "●");
-                    ui.strong("DESK // 3D");
-                    ui.separator();
+    let is_home_desktop = dirs::desktop_dir().as_deref() == Some(current_dir);
 
-                    if ui.button("↑ 上级").clicked() {
-                        actions.push(UiAction::GoUp);
-                    }
-                    if let Some(d) = dirs::desktop_dir() {
-                        if ui.selectable_label(current_dir == d, "桌面").clicked() {
-                            actions.push(UiAction::Navigate(d));
+    if !is_home_desktop || !desktop_mode {
+        egui::Area::new(egui::Id::new("top_left_crumb"))
+            .fixed_pos(Pos2::new(16.0, top_y))
+            .show(ctx, |ui| {
+                glass_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui.button("← 返回上级").clicked() {
+                            actions.push(UiAction::GoUp);
                         }
-                    }
-                    if let Some(d) = dirs::document_dir() {
-                        if ui.selectable_label(current_dir == d, "文稿").clicked() {
-                            actions.push(UiAction::Navigate(d));
+                        if let Some(d) = dirs::desktop_dir() {
+                            if current_dir != d && ui.button("回到桌面").clicked() {
+                                actions.push(UiAction::Navigate(d));
+                            }
                         }
-                    }
-                    if let Some(d) = dirs::download_dir() {
-                        if ui.selectable_label(current_dir == d, "下载").clicked() {
-                            actions.push(UiAction::Navigate(d));
-                        }
-                    }
-                    if let Some(d) = dirs::home_dir() {
-                        if ui.selectable_label(current_dir == d, "主目录").clicked() {
-                            actions.push(UiAction::Navigate(d));
-                        }
-                    }
+                        ui.separator();
+                        let name = current_dir
+                            .file_name()
+                            .map(|s| s.to_string_lossy().to_string())
+                            .unwrap_or_else(|| current_dir.to_string_lossy().to_string());
+                        ui.strong(truncate_chars(&name, 22));
+                    });
                 });
             });
+    }
 
-            ui.add_space(4.0);
-            let dir_cnt = items.iter().filter(|i| i.kind == FileKind::Dir).count();
-            let file_cnt = items.len().saturating_sub(dir_cnt);
-            let dir_name = current_dir.to_string_lossy();
-            ui.label(
-                egui::RichText::new(format!(
-                    "{}  ·  架上 {} 个文件夹 / 桌上 {} 个文件  |  双击书脊打开目录 · 拖文件到书脊归档",
-                    truncate_tail(&dir_name, 36),
-                    dir_cnt,
-                    file_cnt
-                ))
-                .size(11.0)
-                .color(Color32::from_rgba_unmultiplied(215, 210, 202, 165)),
-            );
-        });
-
-    // 3. Top-Right Curated Fixed-Angle & Studio Controls
-    egui::Area::new(egui::Id::new("top_right_bar"))
-        .anchor(Align2::RIGHT_TOP, Vec2::new(-14.0, top_y))
+    // 3. Whisper-Minimal Collapsible Top-Right Studio Drawer (Keeps 98% of Desktop Completely Pure!)
+    egui::Area::new(egui::Id::new("top_right_studio_pill"))
+        .anchor(Align2::RIGHT_TOP, Vec2::new(-16.0, top_y))
         .show(ctx, |ui| {
-            glass_frame().show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 5.0;
-
-                    let desk_txt = if desktop_mode { "窗口模式" } else { "嵌入桌面" };
-                    if ui.selectable_label(desktop_mode, desk_txt).clicked() {
-                        actions.push(UiAction::ToggleDesktopMode);
-                    }
-
-                    ui.separator();
-
-                    ui.add(
-                        egui::TextEdit::singleline(search_query)
-                            .desired_width(96.0)
-                            .hint_text("搜索..."),
-                    );
-                    if !search_query.is_empty() && ui.button("✕").clicked() {
-                        search_query.clear();
-                    }
-
-                    ui.separator();
-
-                    if ui.selectable_label(camera.preset == CameraPreset::Overview, "全览").clicked() {
-                        actions.push(UiAction::SetCameraPreset(CameraPreset::Overview));
-                    }
-                    if ui.selectable_label(camera.preset == CameraPreset::Shelves, "书架").clicked() {
-                        actions.push(UiAction::SetCameraPreset(CameraPreset::Shelves));
-                    }
-                    if ui.selectable_label(camera.preset == CameraPreset::Desk, "桌面").clicked() {
-                        actions.push(UiAction::SetCameraPreset(CameraPreset::Desk));
-                    }
-
-                    ui.separator();
-
-                    if ui.selectable_label(material == DeskMaterial::Walnut, "胡桃木").clicked() {
-                        actions.push(UiAction::SetMaterial(DeskMaterial::Walnut));
-                    }
-                    if ui.selectable_label(material == DeskMaterial::Obsidian, "黑曜石").clicked() {
-                        actions.push(UiAction::SetMaterial(DeskMaterial::Obsidian));
-                    }
-                    if ui.selectable_label(material == DeskMaterial::Oak, "白橡木").clicked() {
-                        actions.push(UiAction::SetMaterial(DeskMaterial::Oak));
-                    }
-
-                    ui.separator();
-
-                    let lamp_txt = if lamp_on { "暖光" } else { "日光" };
-                    if ui.selectable_label(lamp_on, lamp_txt).clicked() {
-                        actions.push(UiAction::ToggleLamp);
-                    }
-                    if ui.button("整理").clicked() {
-                        actions.push(UiAction::TidyDesk);
-                    }
-                    if ui.button("+ 文件夹").clicked() {
-                        actions.push(UiAction::NewFolder);
-                    }
-                    if ui.button("刷新").clicked() {
-                        actions.push(UiAction::Refresh);
-                    }
+            ui.with_layout(egui::Layout::top_down(egui::Align::RIGHT), |ui| {
+                glass_frame().show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if !search_query.is_empty() {
+                            ui.add(
+                                egui::TextEdit::singleline(search_query)
+                                    .desired_width(90.0)
+                                    .hint_text("搜索..."),
+                            );
+                            if ui.button("✕").clicked() {
+                                search_query.clear();
+                            }
+                        }
+                        let btn_label = if *menu_open { "收起控制台 ▴" } else { "✦ 3D 书桌" };
+                        if ui.selectable_label(*menu_open, btn_label).clicked() {
+                            *menu_open = !*menu_open;
+                        }
+                    });
                 });
+
+                if *menu_open {
+                    ui.add_space(6.0);
+                    glass_frame().show(ui, |ui| {
+                        ui.set_min_width(248.0);
+                        ui.spacing_mut().item_spacing.y = 7.0;
+
+                        // Search bar
+                        ui.horizontal(|ui| {
+                            ui.label("寻址:");
+                            ui.add(
+                                egui::TextEdit::singleline(search_query)
+                                    .desired_width(165.0)
+                                    .hint_text("输入文件名高亮定位..."),
+                            );
+                        });
+
+                        ui.separator();
+
+                        // Quick Locations
+                        ui.horizontal(|ui| {
+                            ui.label("目录:");
+                            if let Some(d) = dirs::desktop_dir() {
+                                if ui.selectable_label(current_dir == d, "桌面").clicked() {
+                                    actions.push(UiAction::Navigate(d));
+                                }
+                            }
+                            if let Some(d) = dirs::document_dir() {
+                                if ui.selectable_label(current_dir == d, "文稿").clicked() {
+                                    actions.push(UiAction::Navigate(d));
+                                }
+                            }
+                            if let Some(d) = dirs::download_dir() {
+                                if ui.selectable_label(current_dir == d, "下载").clicked() {
+                                    actions.push(UiAction::Navigate(d));
+                                }
+                            }
+                            if let Some(d) = dirs::home_dir() {
+                                if ui.selectable_label(current_dir == d, "主目录").clicked() {
+                                    actions.push(UiAction::Navigate(d));
+                                }
+                            }
+                        });
+
+                        // Fixed Camera Presets
+                        ui.horizontal(|ui| {
+                            ui.label("视角:");
+                            if ui.selectable_label(camera.preset == CameraPreset::Overview, "全览").clicked() {
+                                actions.push(UiAction::SetCameraPreset(CameraPreset::Overview));
+                            }
+                            if ui.selectable_label(camera.preset == CameraPreset::Shelves, "书架").clicked() {
+                                actions.push(UiAction::SetCameraPreset(CameraPreset::Shelves));
+                            }
+                            if ui.selectable_label(camera.preset == CameraPreset::Desk, "桌面").clicked() {
+                                actions.push(UiAction::SetCameraPreset(CameraPreset::Desk));
+                            }
+                        });
+
+                        // Material & Lighting
+                        ui.horizontal(|ui| {
+                            ui.label("材质:");
+                            if ui.selectable_label(material == DeskMaterial::Walnut, "胡桃木").clicked() {
+                                actions.push(UiAction::SetMaterial(DeskMaterial::Walnut));
+                            }
+                            if ui.selectable_label(material == DeskMaterial::Obsidian, "黑曜石").clicked() {
+                                actions.push(UiAction::SetMaterial(DeskMaterial::Obsidian));
+                            }
+                            if ui.selectable_label(material == DeskMaterial::Oak, "白橡木").clicked() {
+                                actions.push(UiAction::SetMaterial(DeskMaterial::Oak));
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            let lamp_txt = if lamp_on { "💡 台灯: 暖光" } else { "☀ 台灯: 日光" };
+                            if ui.selectable_label(lamp_on, lamp_txt).clicked() {
+                                actions.push(UiAction::ToggleLamp);
+                            }
+                            if ui.button("✦ 整理书桌").clicked() {
+                                actions.push(UiAction::TidyDesk);
+                            }
+                            if ui.button("+ 文件夹").clicked() {
+                                actions.push(UiAction::NewFolder);
+                            }
+                        });
+
+                        ui.separator();
+
+                        ui.horizontal(|ui| {
+                            if ui.button("刷新").clicked() {
+                                actions.push(UiAction::Refresh);
+                            }
+                            let mode_txt = if desktop_mode { "切为普通窗口" } else { "嵌入系统桌面" };
+                            if ui.button(mode_txt).clicked() {
+                                actions.push(UiAction::ToggleDesktopMode);
+                            }
+                            if ui.button("退出服务").clicked() {
+                                actions.push(UiAction::QuitApp);
+                            }
+                        });
+                    });
+                }
             });
         });
 
-    // 4. Bottom Quiet Selection Action Pill
+    // 4. Bottom Quiet Selection Action Pill (clears Dock cleanly in desktop mode)
+    let bot_y = if desktop_mode { -88.0 } else { -18.0 };
     if let Some(sel_id) = selected_id {
         if let Some(item) = items.iter().find(|it| it.id == sel_id) {
             egui::Area::new(egui::Id::new("bottom_selected_bar"))
-                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -16.0))
+                .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, bot_y))
                 .show(ctx, |ui| {
                     glass_frame().show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -450,7 +485,7 @@ pub fn draw_hud(
     // 5. Ephemeral Toast Pill
     if let Some(msg) = toast {
         egui::Area::new(egui::Id::new("toast_pill"))
-            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -68.0))
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, bot_y - 52.0))
             .interactable(false)
             .show(ctx, |ui| {
                 glass_frame().show(ui, |ui| {
@@ -464,8 +499,8 @@ pub fn draw_hud(
 
 fn glass_frame() -> egui::Frame {
     egui::Frame::NONE
-        .fill(Color32::from_rgba_unmultiplied(16, 15, 14, 198))
-        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 30)))
+        .fill(Color32::from_rgba_unmultiplied(15, 14, 13, 188))
+        .stroke(Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 28)))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(egui::Margin::symmetric(12, 7))
 }
@@ -477,13 +512,4 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
     out.push('…');
     out
-}
-
-fn truncate_tail(s: &str, max_chars: usize) -> String {
-    let count = s.chars().count();
-    if count <= max_chars {
-        return s.to_string();
-    }
-    let tail: String = s.chars().skip(count - max_chars + 1).collect();
-    format!("…{tail}")
 }
