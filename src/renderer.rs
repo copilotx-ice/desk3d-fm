@@ -1,12 +1,13 @@
 use bytemuck::{Pod, Zeroable};
+use chrono::{Local, Timelike};
 use glam::{Mat4, Quat, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::camera::StudioCamera;
 use crate::fs_engine::{DeskItem, FileKind, BINDER_D, BINDER_H, BINDER_W, SHELF_Y, SHELF_Z};
 use crate::mesh::{
-    make_beveled_box, make_ceramic_mug, make_curved_binder, make_cylinder, make_lamp_dome,
-    MeshData, Vertex,
+    make_beveled_box, make_ceramic_mug, make_clock_case, make_curved_binder, make_cylinder,
+    make_luxo_shade, make_sphere, make_spring_coil, MeshData, Vertex,
 };
 
 pub const MSAA_SAMPLES: u32 = 4;
@@ -23,27 +24,30 @@ pub enum DeskMaterial {
 }
 
 impl DeskMaterial {
-    pub fn colors(self) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
-        // (wood1, wood2, desk_mat, bg_clear, back_wall)
+    /// Returns (wood1, wood2, cutting_mat_base, cutting_mat_ink, bg_clear, back_wall)
+    pub fn colors(self) -> ([f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3], [f32; 3]) {
         match self {
             Self::Walnut => (
                 [0.25, 0.135, 0.075],
                 [0.13, 0.068, 0.036],
-                [0.052, 0.058, 0.070],
+                [0.038, 0.155, 0.105], // Classic OLFA/Tamiya deep emerald cutting mat
+                [0.72, 0.88, 0.78],    // Crisp pale mint-ivory drafting grid ink
                 [0.018, 0.017, 0.016],
                 [0.088, 0.082, 0.076],
             ),
             Self::Obsidian => (
                 [0.055, 0.068, 0.095],
                 [0.026, 0.034, 0.050],
-                [0.030, 0.036, 0.050],
+                [0.055, 0.066, 0.082], // Matte charcoal graphite cutting mat
+                [0.64, 0.76, 0.86],    // Cool drafting silver-cyan grid ink
                 [0.008, 0.011, 0.020],
                 [0.038, 0.046, 0.066],
             ),
             Self::Oak => (
                 [0.52, 0.38, 0.23],
                 [0.37, 0.25, 0.14],
-                [0.14, 0.155, 0.175],
+                [0.042, 0.168, 0.115], // Classic architect green cutting mat on light oak
+                [0.78, 0.92, 0.84],
                 [0.095, 0.098, 0.105],
                 [0.26, 0.255, 0.245],
             ),
@@ -94,6 +98,33 @@ impl InstanceRaw {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn from_quat(
+        pos: Vec3,
+        q: Quat,
+        scale: Vec3,
+        color: [f32; 3],
+        color2: [f32; 3],
+        emissive: [f32; 3],
+        metallic: f32,
+        roughness: f32,
+        clearcoat: f32,
+        mat_type: i32,
+        seed: f32,
+    ) -> Self {
+        let mat = Mat4::from_scale_rotation_translation(scale, q, pos).to_cols_array_2d();
+        Self {
+            m0: mat[0],
+            m1: mat[1],
+            m2: mat[2],
+            m3: mat[3],
+            color: [color[0], color[1], color[2], metallic],
+            color2: [color2[0], color2[1], color2[2], roughness],
+            emissive: [emissive[0], emissive[1], emissive[2], clearcoat],
+            extra: [mat_type as f32, seed, 0.0, 0.0],
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn new(
         pos: Vec3,
         rot: Vec3,
@@ -108,17 +139,38 @@ impl InstanceRaw {
         seed: f32,
     ) -> Self {
         let q = Quat::from_euler(glam::EulerRot::YXZ, rot.y, rot.x, rot.z);
-        let mat = Mat4::from_scale_rotation_translation(scale, q, pos).to_cols_array_2d();
-        Self {
-            m0: mat[0],
-            m1: mat[1],
-            m2: mat[2],
-            m3: mat[3],
-            color: [color[0], color[1], color[2], metallic],
-            color2: [color2[0], color2[1], color2[2], roughness],
-            emissive: [emissive[0], emissive[1], emissive[2], clearcoat],
-            extra: [mat_type as f32, seed, 0.0, 0.0],
-        }
+        Self::from_quat(pos, q, scale, color, color2, emissive, metallic, roughness, clearcoat, mat_type, seed)
+    }
+
+    /// Connect two 3D points `a` and `b` exactly with an aligned Y-axis rod/spring mesh!
+    #[allow(clippy::too_many_arguments)]
+    fn between(
+        a: Vec3,
+        b: Vec3,
+        diameter: f32,
+        color: [f32; 3],
+        metallic: f32,
+        roughness: f32,
+        clearcoat: f32,
+        mat_type: i32,
+    ) -> Self {
+        let delta = b - a;
+        let len = delta.length().max(0.001);
+        let dir = delta / len;
+        let q = Quat::from_rotation_arc(Vec3::Y, dir);
+        Self::from_quat(
+            (a + b) * 0.5,
+            q,
+            Vec3::new(diameter, len, diameter),
+            color,
+            color,
+            [0.0; 3],
+            metallic,
+            roughness,
+            clearcoat,
+            mat_type,
+            0.0,
+        )
     }
 }
 
@@ -227,9 +279,12 @@ pub struct DeskRenderer {
 
     boxes: InstancedMesh,
     cyls: InstancedMesh,
+    spheres: InstancedMesh,
+    springs: InstancedMesh,
+    clock_cases: InstancedMesh,
     binders: InstancedMesh,
     mugs: InstancedMesh,
-    lamp_domes: InstancedMesh,
+    luxo_shades: InstancedMesh,
 }
 
 impl DeskRenderer {
@@ -382,7 +437,6 @@ impl DeskRenderer {
             cache: None,
         });
 
-        // Main PBR pipeline renders to Linear HDR Rgba16Float with 4x MSAA!
         let main_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("pbr-hdr-pipeline"),
             layout: Some(&main_pl),
@@ -423,7 +477,6 @@ impl DeskRenderer {
             cache: None,
         });
 
-        // Post-processing HDR Bloom & ACES Composite pipelines
         let post_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("post-bgl"),
             entries: &[
@@ -505,9 +558,12 @@ impl DeskRenderer {
 
         let boxes = InstancedMesh::new(device, &make_beveled_box(0.045), 1024);
         let cyls = InstancedMesh::new(device, &make_cylinder(40), 256);
+        let spheres = InstancedMesh::new(device, &make_sphere(16, 24), 32);
+        let springs = InstancedMesh::new(device, &make_spring_coil(11, 10), 16);
+        let clock_cases = InstancedMesh::new(device, &make_clock_case(44), 4);
         let binders = InstancedMesh::new(device, &make_curved_binder(), 64);
         let mugs = InstancedMesh::new(device, &make_ceramic_mug(36), 8);
-        let lamp_domes = InstancedMesh::new(device, &make_lamp_dome(36), 8);
+        let luxo_shades = InstancedMesh::new(device, &make_luxo_shade(44), 4);
 
         Self {
             shadow_pipeline,
@@ -524,9 +580,12 @@ impl DeskRenderer {
             targets,
             boxes,
             cyls,
+            spheres,
+            springs,
+            clock_cases,
             binders,
             mugs,
-            lamp_domes,
+            luxo_shades,
         }
     }
 
@@ -534,16 +593,333 @@ impl DeskRenderer {
         self.targets = create_post_targets(device, &self.post_bgl, &self.post_sampler, width, height);
     }
 
-    fn build_scene_instances(&mut self, info: &RenderStateInfo<'_>) {
+    /// Build the iconic Pixar Luxo Jr. articulated dual-arm spring desk lamp!
+    fn build_pixar_luxo_lamp(&mut self, lamp_on: f32) -> Vec3 {
+        let base = Vec3::new(-5.18, 0.0, -1.42);
+        // Classic Pixar Luxo Jr. warm satin ivory-silver lacquer + polished steel rods & springs + charcoal joints
+        let enamel = [0.80, 0.78, 0.74];
+        let chrome = [0.76, 0.78, 0.82];
+        let dark_joint = [0.11, 0.12, 0.15];
+        let brass = [0.82, 0.64, 0.28];
+
+        // 1) Weighted stepped circular domed base + crimson power switch
+        self.cyls.push(InstanceRaw::new(
+            base + Vec3::new(0.0, 0.045, 0.0), Vec3::ZERO, Vec3::new(1.06, 0.09, 1.06),
+            enamel, enamel, [0.0; 3], 0.25, 0.22, 0.75, 0, 0.0,
+        ));
+        self.cyls.push(InstanceRaw::new(
+            base + Vec3::new(0.0, 0.115, 0.0), Vec3::ZERO, Vec3::new(0.82, 0.075, 0.82),
+            enamel, enamel, [0.0; 3], 0.25, 0.22, 0.75, 0, 0.0,
+        ));
+        // Little crimson power rocker button sitting on front-right rim of base
+        self.boxes.push(InstanceRaw::new(
+            base + Vec3::new(0.28, 0.135, 0.24), Vec3::new(0.0, 0.6, 0.0), Vec3::new(0.11, 0.06, 0.08),
+            [0.82, 0.14, 0.14], [0.82, 0.14, 0.14], [0.18 * lamp_on, 0.02, 0.02], 0.1, 0.3, 0.5, 0, 0.0,
+        ));
+        // Base swivel turret stem
+        self.cyls.push(InstanceRaw::new(
+            base + Vec3::new(0.0, 0.22, 0.0), Vec3::ZERO, Vec3::new(0.24, 0.16, 0.24),
+            chrome, chrome, [0.0; 3], 0.94, 0.16, 0.4, 5, 0.0,
+        ));
+
+        // 2) Exact 3D Kinematic Joint Coordinates (angled gracefully toward center cutting mat!)
+        let p_base = base + Vec3::new(0.0, 0.30, 0.0);
+        let p_elbow = base + Vec3::new(-0.34, 1.48, -0.18);
+        let p_wrist = base + Vec3::new(0.76, 2.38, 0.48);
+
+        // Direction perpendicular in XZ to offset parallel double rods cleanly
+        let side = Vec3::new(-0.42, 0.0, 0.91).normalize();
+        let fwd_off = Vec3::new(0.09, 0.0, 0.04);
+
+        // Lower joint bracket & bolt
+        self.boxes.push(InstanceRaw::new(
+            p_base, Vec3::new(0.0, 0.42, 0.0), Vec3::new(0.22, 0.14, 0.22),
+            dark_joint, dark_joint, [0.0; 3], 0.82, 0.28, 0.2, 5, 0.0,
+        ));
+
+        // 3) Lower Parallel Dual-Bar Arm (4 slender precision tubes: 2 front + 2 back!) + 2 Helical Coil Springs!
+        for s in [-0.075_f32, 0.075] {
+            let off_s = side * s;
+            self.cyls.push(InstanceRaw::between(
+                p_base + off_s - fwd_off * 0.5, p_elbow + off_s - fwd_off * 0.5,
+                0.036, enamel, 0.35, 0.24, 0.6, 0,
+            ));
+            self.cyls.push(InstanceRaw::between(
+                p_base + off_s + fwd_off * 0.8, p_elbow + off_s + fwd_off * 0.8,
+                0.032, chrome, 0.94, 0.16, 0.35, 5,
+            ));
+            // REAL 3D HELICAL TENSION SPRING flanking both sides of the lower arm!
+            let sp_a = p_base + off_s * 1.45 + Vec3::new(0.08, 0.05, 0.02);
+            let sp_b = p_base.lerp(p_elbow, 0.78) + off_s * 1.45 - Vec3::new(0.04, 0.0, 0.02);
+            self.springs.push(InstanceRaw::between(
+                sp_a, sp_b, 0.105, chrome, 0.96, 0.16, 0.4, 5,
+            ));
+        }
+
+        // 4) Iconic Circular Elbow Knuckle Joint + Brushed Brass Wingnut Caps
+        self.cyls.push(InstanceRaw::between(
+            p_elbow - side * 0.14, p_elbow + side * 0.14,
+            0.20, dark_joint, 0.84, 0.26, 0.25, 5,
+        ));
+        self.cyls.push(InstanceRaw::between(
+            p_elbow - side * 0.17, p_elbow + side * 0.17,
+            0.10, brass, 0.95, 0.18, 0.45, 5,
+        ));
+
+        // 5) Upper Parallel Articulated Arm + Upper Helical Tension Spring!
+        for s in [-0.058_f32, 0.058] {
+            let off_s = side * s;
+            self.cyls.push(InstanceRaw::between(
+                p_elbow + off_s + Vec3::new(0.0, 0.04, 0.0),
+                p_wrist + off_s + Vec3::new(0.0, 0.04, 0.0),
+                0.034, enamel, 0.35, 0.24, 0.6, 0,
+            ));
+            self.cyls.push(InstanceRaw::between(
+                p_elbow + off_s - Vec3::new(0.0, 0.06, 0.0),
+                p_wrist + off_s - Vec3::new(0.0, 0.06, 0.0),
+                0.028, chrome, 0.94, 0.16, 0.35, 5,
+            ));
+        }
+        // Upper tension spring running cleanly along top of upper arm!
+        self.springs.push(InstanceRaw::between(
+            p_elbow + Vec3::new(0.06, 0.12, 0.04),
+            p_elbow.lerp(p_wrist, 0.72) + Vec3::new(0.0, 0.11, 0.0),
+            0.095, chrome, 0.96, 0.16, 0.4, 5,
+        ));
+
+        // 6) Wrist Swivel Joint + Iconic Pixar Luxo Jr. Flared Bell Shade!
+        self.spheres.push(InstanceRaw::new(
+            p_wrist, Vec3::ZERO, Vec3::splat(0.16),
+            dark_joint, dark_joint, [0.0; 3], 0.85, 0.24, 0.3, 5, 0.0,
+        ));
+        // Aim lamp shade toward the center of the cutting mat (0.0, 0.0, 0.25)
+        let aim_target = Vec3::new(-0.35, 0.0, 0.25);
+        let aim_dir = (aim_target - p_wrist).normalize();
+        // Luxo shade opens toward -Y in local space, so align -Y with aim_dir (i.e. +Y with -aim_dir)!
+        let shade_q = Quat::from_rotation_arc(Vec3::Y, -aim_dir);
+        let shade_center = p_wrist + aim_dir * 0.40;
+
+        self.luxo_shades.push(InstanceRaw::from_quat(
+            shade_center,
+            shade_q,
+            Vec3::new(0.96, 0.92, 0.96),
+            enamel,
+            enamel,
+            [0.0; 3],
+            0.28,
+            0.20,
+            0.82,
+            0,
+            0.0,
+        ));
+        // Rear dark heat-vent neck ring on top of Luxo shade
+        self.cyls.push(InstanceRaw::from_quat(
+            p_wrist + aim_dir * 0.04,
+            shade_q,
+            Vec3::new(0.24, 0.14, 0.24),
+            dark_joint,
+            dark_joint,
+            [0.0; 3],
+            0.82,
+            0.28,
+            0.25,
+            5,
+            0.0,
+        ));
+
+        // 7) Glowing Warm Frosted Tungsten Spherical Bulb nestled inside the Luxo bell shade!
+        let bulb_pos = p_wrist + aim_dir * 0.56;
+        let lg = lamp_on * 3.8 + 0.35;
+        self.spheres.push(InstanceRaw::new(
+            bulb_pos,
+            Vec3::ZERO,
+            Vec3::splat(0.30),
+            [1.0, 0.94, 0.82],
+            [1.0, 0.94, 0.82],
+            [lg, lg * 0.82, lg * 0.52],
+            0.04,
+            0.18,
+            0.6,
+            0,
+            0.0,
+        ));
+
+        bulb_pos
+    }
+
+    /// Build a realistic sculpted Braun / Leica-inspired Round Mechanical Analog Desk Clock
+    /// with 12 physical metallic hour indices and LIVE moving 3D Hour / Minute / Red Second hands!
+    fn build_analog_desk_clock(&mut self) {
+        let center = Vec3::new(5.05, 0.56, -1.48);
+        // Slightly turned toward viewer & tilted back ergonomically (-12 deg)
+        let clock_q = Quat::from_euler(glam::EulerRot::YXZ, -0.26, -0.18, 0.0);
+        // Clock case mesh axis is +Y; rotate +90 deg around X so front bezel faces local +Z!
+        let case_q = clock_q * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+
+        let housing_col = [0.13, 0.14, 0.17];
+        let brass = [0.80, 0.64, 0.30];
+        let dial_ivory = [0.91, 0.89, 0.83];
+        let hand_dark = [0.09, 0.10, 0.12];
+        let sec_red = [0.88, 0.15, 0.12];
+
+        // 1) Twin machined brass feet supporting the round clock cleanly on the wooden desk
+        for fx in [-0.28_f32, 0.28] {
+            let foot_pos = center + clock_q * Vec3::new(fx, -0.49, -0.02);
+            self.cyls.push(InstanceRaw::new(
+                Vec3::new(foot_pos.x, 0.055, foot_pos.z),
+                Vec3::ZERO,
+                Vec3::new(0.11, 0.11, 0.11),
+                brass,
+                brass,
+                [0.0; 3],
+                0.95,
+                0.18,
+                0.4,
+                5,
+                0.0,
+            ));
+        }
+
+        // 2) Sculpted Recessed Round Machined Aluminum Case (diameter 1.04, depth 0.34)
+        self.clock_cases.push(InstanceRaw::from_quat(
+            center,
+            case_q,
+            Vec3::new(1.04, 0.34, 1.04),
+            housing_col,
+            housing_col,
+            [0.0; 3],
+            0.88,
+            0.22,
+            0.38,
+            5,
+            0.0,
+        ));
+
+        // 3) Matte Warm-Ivory Recessed Dial Plate
+        let dial_z = 0.095_f32;
+        self.cyls.push(InstanceRaw::from_quat(
+            center + clock_q * Vec3::new(0.0, 0.0, dial_z - 0.012),
+            case_q,
+            Vec3::new(0.89, 0.024, 0.89),
+            dial_ivory,
+            dial_ivory,
+            [0.02, 0.02, 0.018],
+            0.04,
+            0.68,
+            0.12,
+            0,
+            0.0,
+        ));
+
+        // 4) 12 Real 3D Physical Raised Metallic Hour Tick Marks around the Dial!
+        for h in 0..12 {
+            let ang = (h as f32 / 12.0) * std::f32::consts::TAU;
+            let major = h % 3 == 0;
+            let r = 0.365_f32;
+            let local_pos = Vec3::new(ang.sin() * r, ang.cos() * r, dial_z + 0.006);
+            let tick_q = clock_q * Quat::from_rotation_z(-ang);
+            self.boxes.push(InstanceRaw::from_quat(
+                center + clock_q * local_pos,
+                tick_q,
+                Vec3::new(if major { 0.030 } else { 0.016 }, if major { 0.095 } else { 0.060 }, 0.014),
+                if major { hand_dark } else { [0.24, 0.25, 0.28] },
+                hand_dark,
+                [0.0; 3],
+                0.78,
+                0.24,
+                0.2,
+                5,
+                0.0,
+            ));
+        }
+
+        // 5) REAL LIVE LOCAL TIME -> SMOOTH 3D PHYSICAL HOUR, MINUTE & SWEEPING RED SECOND HANDS!
+        let now = Local::now();
+        let sec = now.second() as f32 + (now.nanosecond() as f32 * 1e-9);
+        let min = now.minute() as f32 + sec / 60.0;
+        let hr = (now.hour() % 12) as f32 + min / 60.0;
+
+        let ang_sec = (sec / 60.0) * std::f32::consts::TAU;
+        let ang_min = (min / 60.0) * std::f32::consts::TAU;
+        let ang_hr = (hr / 12.0) * std::f32::consts::TAU;
+
+        // Hour hand
+        let q_hr = clock_q * Quat::from_rotation_z(-ang_hr);
+        self.boxes.push(InstanceRaw::from_quat(
+            center + clock_q * Vec3::new(ang_hr.sin() * 0.11, ang_hr.cos() * 0.11, dial_z + 0.020),
+            q_hr,
+            Vec3::new(0.034, 0.25, 0.012),
+            hand_dark,
+            hand_dark,
+            [0.0; 3],
+            0.75,
+            0.26,
+            0.25,
+            5,
+            0.0,
+        ));
+
+        // Minute hand
+        let q_min = clock_q * Quat::from_rotation_z(-ang_min);
+        self.boxes.push(InstanceRaw::from_quat(
+            center + clock_q * Vec3::new(ang_min.sin() * 0.155, ang_min.cos() * 0.155, dial_z + 0.032),
+            q_min,
+            Vec3::new(0.024, 0.35, 0.010),
+            hand_dark,
+            hand_dark,
+            [0.0; 3],
+            0.78,
+            0.24,
+            0.25,
+            5,
+            0.0,
+        ));
+
+        // Sweeping Crimson-Red Second hand (Dieter Rams / Braun signature accent!)
+        let q_sec = clock_q * Quat::from_rotation_z(-ang_sec);
+        self.boxes.push(InstanceRaw::from_quat(
+            center + clock_q * Vec3::new(ang_sec.sin() * 0.145, ang_sec.cos() * 0.145, dial_z + 0.044),
+            q_sec,
+            Vec3::new(0.011, 0.39, 0.008),
+            sec_red,
+            sec_red,
+            [0.18, 0.02, 0.02],
+            0.35,
+            0.25,
+            0.4,
+            0,
+            0.0,
+        ));
+
+        // Brushed brass central pinion cap
+        self.cyls.push(InstanceRaw::from_quat(
+            center + clock_q * Vec3::new(0.0, 0.0, dial_z + 0.048),
+            case_q,
+            Vec3::new(0.068, 0.026, 0.068),
+            brass,
+            brass,
+            [0.0; 3],
+            0.96,
+            0.16,
+            0.45,
+            5,
+            0.0,
+        ));
+    }
+
+    fn build_scene_instances(&mut self, info: &RenderStateInfo<'_>) -> Vec3 {
         self.boxes.clear();
         self.cyls.clear();
+        self.spheres.clear();
+        self.springs.clear();
+        self.clock_cases.clear();
         self.binders.clear();
         self.mugs.clear();
-        self.lamp_domes.clear();
+        self.luxo_shades.clear();
 
-        let (wood1, wood2, mat_col, _, wall_col) = info.material.colors();
+        let (wood1, wood2, mat_col, mat_ink, _, wall_col) = info.material.colors();
 
-        // 1. Matte Architectural Micro-Plaster Studio Back Wall (mat_type = 7)
+        // 1. Matte Architectural Micro-Plaster Studio Back Wall
         self.boxes.push(InstanceRaw::new(
             Vec3::new(0.0, 3.2, -3.48),
             Vec3::ZERO,
@@ -558,22 +934,20 @@ impl DeskRenderer {
             0.0,
         ));
 
-        // Luxury Designer Acoustic Wood-Slat Wall Backdrop behind the 3 shelves!
-        // Dark charcoal acoustic felt backing panel
+        // Acoustic Wood-Slat Wall Backdrop behind the 3 shelves (using mat_type=0 dark felt)
         self.boxes.push(InstanceRaw::new(
             Vec3::new(0.0, 3.1, -3.29),
             Vec3::ZERO,
             Vec3::new(10.6, 6.2, 0.05),
-            [0.028, 0.030, 0.035],
-            [0.028, 0.030, 0.035],
+            [0.024, 0.026, 0.030],
+            [0.024, 0.026, 0.030],
             [0.0; 3],
             0.02,
             0.95,
             0.0,
-            2,
+            0,
             0.0,
         ));
-        // 30 vertical slender timber acoustic slats creating rich architectural light/shadow rhythm
         for s in 0..30 {
             let sx = -5.08 + s as f32 * 0.35;
             self.boxes.push(InstanceRaw::new(
@@ -591,8 +965,8 @@ impl DeskRenderer {
             ));
         }
 
-        // 2. THREE WALL-MOUNTED FLOATING SHELVES WITH BRUSHED BRASS BRACKETS & HDR LED STRIPS
-        let shelf_led = 1.05 + info.lamp_on * 2.1; // HDR > 1.0 feeds soft optical Bloom!
+        // 2. THREE WALL-MOUNTED FLOATING SHELVES
+        let shelf_led = 1.05 + info.lamp_on * 2.1;
         for &sy in &SHELF_Y {
             self.boxes.push(InstanceRaw::new(
                 Vec3::new(0.0, sy - 0.06, SHELF_Z),
@@ -650,7 +1024,6 @@ impl DeskRenderer {
                     0.0,
                 ));
             }
-            // HDR warm linear LED strip under each shelf (blooms softly in post.wgsl!)
             self.boxes.push(InstanceRaw::new(
                 Vec3::new(0.0, sy - 0.125, SHELF_Z + 0.38),
                 Vec3::ZERO,
@@ -696,120 +1069,25 @@ impl DeskRenderer {
             ));
         }
 
-        // 4. Pebbled Stitched Matte Leather Desk Mat
+        // 4. PROFESSIONAL SELF-HEALING ARCHITECT CUTTING MAT (美工垫板, mat_type = 2!)
         self.boxes.push(InstanceRaw::new(
             Vec3::new(0.0, 0.017, 0.25),
             Vec3::ZERO,
             Vec3::new(8.8, 0.034, 4.25),
             mat_col,
-            mat_col,
+            mat_ink,
             [0.0; 3],
             0.02,
-            0.84,
-            0.0,
+            0.80,
+            0.05,
             2,
             0.0,
         ));
 
-        // 5. Sculpted Designer Architect Desk Lamp (Curved Parabolic Shade + Brass Hinges!)
-        let lx = -5.25;
-        let lz = -1.65;
-        self.cyls.push(InstanceRaw::new(
-            Vec3::new(lx, 0.07, lz),
-            Vec3::ZERO,
-            Vec3::new(0.88, 0.14, 0.88),
-            [0.09, 0.10, 0.12],
-            [0.09, 0.10, 0.12],
-            [0.0; 3],
-            0.86,
-            0.24,
-            0.25,
-            5,
-            0.0,
-        ));
-        self.cyls.push(InstanceRaw::new(
-            Vec3::new(lx, 0.16, lz),
-            Vec3::ZERO,
-            Vec3::new(0.26, 0.08, 0.26),
-            [0.78, 0.60, 0.28],
-            [0.78, 0.60, 0.28],
-            [0.0; 3],
-            0.94,
-            0.18,
-            0.4,
-            5,
-            0.0,
-        ));
-        self.cyls.push(InstanceRaw::new(
-            Vec3::new(lx + 0.18, 0.95, lz + 0.10),
-            Vec3::new(0.1, 0.0, -0.20),
-            Vec3::new(0.075, 1.78, 0.075),
-            [0.12, 0.14, 0.18],
-            [0.12, 0.14, 0.18],
-            [0.0; 3],
-            0.88,
-            0.24,
-            0.2,
-            5,
-            0.0,
-        ));
-        self.cyls.push(InstanceRaw::new(
-            Vec3::new(lx + 0.36, 1.80, lz + 0.20),
-            Vec3::new(std::f32::consts::FRAC_PI_2, 0.0, 0.0),
-            Vec3::new(0.16, 0.14, 0.16),
-            [0.78, 0.60, 0.28],
-            [0.78, 0.60, 0.28],
-            [0.0; 3],
-            0.94,
-            0.18,
-            0.4,
-            5,
-            0.0,
-        ));
-        self.cyls.push(InstanceRaw::new(
-            Vec3::new(lx + 0.64, 2.24, lz + 0.38),
-            Vec3::new(0.22, 0.0, -0.56),
-            Vec3::new(0.068, 1.15, 0.068),
-            [0.12, 0.14, 0.18],
-            [0.12, 0.14, 0.18],
-            [0.0; 3],
-            0.88,
-            0.24,
-            0.2,
-            5,
-            0.0,
-        ));
-        // Sculpted Curved Parabolic Dome Lamp Shade!
-        self.lamp_domes.push(InstanceRaw::new(
-            Vec3::new(lx + 1.02, 2.52, lz + 0.58),
-            Vec3::new(0.24, 0.36, -0.44),
-            Vec3::new(0.92, 0.56, 0.92),
-            [0.10, 0.11, 0.14],
-            [0.10, 0.11, 0.14],
-            [0.0; 3],
-            0.84,
-            0.22,
-            0.35,
-            5,
-            0.0,
-        ));
-        // Glowing HDR warm diffuser disc tucked inside dome (produces soft bloom!)
-        let lg = info.lamp_on * 3.2 + 0.25;
-        self.cyls.push(InstanceRaw::new(
-            Vec3::new(lx + 1.10, 2.34, lz + 0.64),
-            Vec3::new(0.24, 0.36, -0.44),
-            Vec3::new(0.68, 0.06, 0.68),
-            [1.0, 0.92, 0.78],
-            [1.0, 0.92, 0.78],
-            [lg, lg * 0.80, lg * 0.50],
-            0.05,
-            0.2,
-            0.0,
-            0,
-            0.0,
-        ));
+        // 5. PIXAR LUXO JR. ARTICULATED SPRING DESK LAMP (Left side)
+        let bulb_pos = self.build_pixar_luxo_lamp(info.lamp_on);
 
-        // 6. Sculpted Glazed Ceramic Coffee Mug with Real Curved C-Handle!
+        // 6. Sculpted Glazed Ceramic Coffee Mug with Curved C-Handle
         let mx = -5.15;
         let mz = 1.15;
         self.mugs.push(InstanceRaw::new(
@@ -825,7 +1103,6 @@ impl DeskRenderer {
             0,
             0.0,
         ));
-        // Dark reflective coffee surface inside mug
         self.cyls.push(InstanceRaw::new(
             Vec3::new(mx, 0.56, mz),
             Vec3::ZERO,
@@ -840,35 +1117,8 @@ impl DeskRenderer {
             0.0,
         ));
 
-        // 7. Brushed Aluminum OLED Desk Clock Stand
-        let cx = 5.05;
-        let cz = -1.65;
-        self.boxes.push(InstanceRaw::new(
-            Vec3::new(cx, 0.32, cz),
-            Vec3::new(-0.22, -0.26, 0.0),
-            Vec3::new(1.28, 0.60, 0.32),
-            [0.13, 0.14, 0.17],
-            [0.13, 0.14, 0.17],
-            [0.0; 3],
-            0.88,
-            0.22,
-            0.3,
-            5,
-            0.0,
-        ));
-        self.boxes.push(InstanceRaw::new(
-            Vec3::new(cx - 0.04, 0.34, cz + 0.13),
-            Vec3::new(-0.22, -0.26, 0.0),
-            Vec3::new(1.08, 0.40, 0.04),
-            [0.02, 0.04, 0.07],
-            [0.02, 0.04, 0.07],
-            [0.06, 0.24, 0.36],
-            0.12,
-            0.06,
-            0.98,
-            0,
-            0.0,
-        ));
+        // 7. REAL SCULPTED ROUND MECHANICAL ANALOG DESK CLOCK (Right rear!)
+        self.build_analog_desk_clock();
 
         // 8. Metallic Desk Trash Can
         let tx = TRASH_POS.x;
@@ -923,7 +1173,7 @@ impl DeskRenderer {
             0.0,
         ));
 
-        // 9. ALL FOLDERS (CURVED-SPINE HARDCOVER BINDERS ON 3 WALL SHELVES) & DESK FILES
+        // 9. ALL FOLDERS ON WALL SHELVES & FILES ON CUTTING MAT
         let query = info.search_query.trim().to_lowercase();
         for (idx, item) in info.items.iter().enumerate() {
             let seed = (idx as f32 + 1.0) * 1.37;
@@ -950,7 +1200,6 @@ impl DeskRenderer {
 
             match item.kind {
                 FileKind::Dir => {
-                    // Subtle natural book-height variation (±4%) so the shelf feels handcrafted, not cloned!
                     let h_var = 1.0 + ((seed * 3.7).sin() * 0.045);
                     let bh = BINDER_H * h_var;
                     let c = [
@@ -961,7 +1210,6 @@ impl DeskRenderer {
                     let em = [c[0] * boost, c[1] * boost, c[2] * boost];
                     let front_z = z + BINDER_D * 0.5;
 
-                    // TRUE CURVED-SPINE HARDCOVER BOOK BINDER MESH!
                     self.binders.push(InstanceRaw::new(
                         Vec3::new(x, y + bh * 0.5, z),
                         rot,
@@ -975,7 +1223,6 @@ impl DeskRenderer {
                         6,
                         seed,
                     ));
-                    // Warm archival parchment SPINE LABEL CARD hugging the front spine curve
                     let plate_col = if is_hover || is_sel || is_drop_folder || matches_search {
                         [0.98 * dim, 0.95 * dim, 0.87 * dim]
                     } else {
@@ -1001,7 +1248,6 @@ impl DeskRenderer {
                         0,
                         seed,
                     ));
-                    // Top & bottom brushed-brass spine foil bands
                     for band_y in [y + bh * 0.92, y + bh * 0.23] {
                         self.boxes.push(InstanceRaw::new(
                             Vec3::new(x, band_y, front_z - 0.005),
@@ -1017,7 +1263,6 @@ impl DeskRenderer {
                             seed,
                         ));
                     }
-                    // Brushed brass finger-pull eyelet ring near bottom of spine
                     self.cyls.push(InstanceRaw::new(
                         Vec3::new(x, y + 0.13, front_z - 0.004),
                         Vec3::new(std::f32::consts::FRAC_PI_2, 0.0, 0.0),
@@ -1100,7 +1345,6 @@ impl DeskRenderer {
                         5,
                         seed,
                     ));
-                    // HDR glowing cyan LED bar (produces crisp subtle bloom!)
                     self.boxes.push(InstanceRaw::new(
                         Vec3::new(x - 0.06, y + 0.19, z - 0.22),
                         rot,
@@ -1253,6 +1497,8 @@ impl DeskRenderer {
                 }
             }
         }
+
+        bulb_pos
     }
 
     pub fn render(
@@ -1264,14 +1510,16 @@ impl DeskRenderer {
         aspect: f32,
         info: &RenderStateInfo<'_>,
     ) {
-        self.build_scene_instances(info);
+        let bulb_pos = self.build_scene_instances(info);
         self.boxes.upload(queue);
         self.cyls.upload(queue);
+        self.spheres.upload(queue);
+        self.springs.upload(queue);
+        self.clock_cases.upload(queue);
         self.binders.upload(queue);
         self.mugs.upload(queue);
-        self.lamp_domes.upload(queue);
+        self.luxo_shades.upload(queue);
 
-        let lamp_pos = Vec3::new(-4.15, 2.40, -1.02);
         let light_view = Mat4::look_at_rh(
             Vec3::new(-4.2, 9.6, 5.4),
             Vec3::new(0.0, 1.8, -1.2),
@@ -1280,13 +1528,13 @@ impl DeskRenderer {
         let light_proj = Mat4::orthographic_rh(-8.8, 8.8, -6.5, 6.8, 1.0, 26.0);
         let light_vp = light_proj * light_view;
 
-        let (_, _, _, bg, _) = info.material.colors();
+        let (_, _, _, _, bg, _) = info.material.colors();
         let eye = camera.current_eye();
         let uniforms = SceneUniforms {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
             light_view_proj: light_vp.to_cols_array_2d(),
             cam_pos: [eye.x, eye.y, eye.z, info.lamp_on],
-            lamp_pos: [lamp_pos.x, lamp_pos.y, lamp_pos.z, info.time],
+            lamp_pos: [bulb_pos.x, bulb_pos.y, bulb_pos.z, info.time],
             bg_color: [bg[0], bg[1], bg[2], 1.0],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -1311,12 +1559,15 @@ impl DeskRenderer {
             spass.set_bind_group(0, &self.shadow_bind_group, &[]);
             self.boxes.draw(&mut spass);
             self.cyls.draw(&mut spass);
+            self.spheres.draw(&mut spass);
+            self.springs.draw(&mut spass);
+            self.clock_cases.draw(&mut spass);
             self.binders.draw(&mut spass);
             self.mugs.draw(&mut spass);
-            self.lamp_domes.draw(&mut spass);
+            self.luxo_shades.draw(&mut spass);
         }
 
-        // PASS 2: 4x MSAA LINEAR HDR PBR PASS -> resolves to Rgba16Float hdr_resolve_view
+        // PASS 2: 4x MSAA LINEAR HDR PBR PASS
         {
             let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("pbr-hdr-pass"),
@@ -1348,9 +1599,12 @@ impl DeskRenderer {
             rpass.set_bind_group(0, &self.bind_group, &[]);
             self.boxes.draw(&mut rpass);
             self.cyls.draw(&mut rpass);
+            self.spheres.draw(&mut rpass);
+            self.springs.draw(&mut rpass);
+            self.clock_cases.draw(&mut rpass);
             self.binders.draw(&mut rpass);
             self.mugs.draw(&mut rpass);
-            self.lamp_domes.draw(&mut rpass);
+            self.luxo_shades.draw(&mut rpass);
         }
 
         // PASS 3: HALF-RES HDR BLOOM HORIZONTAL BLUR

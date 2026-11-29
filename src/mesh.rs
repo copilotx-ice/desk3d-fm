@@ -73,7 +73,6 @@ pub fn make_beveled_box(bevel: f32) -> MeshData {
     push_quad(&mut v, &mut i, Vec3::new(-m, h, m), Vec3::new(m, h, m), Vec3::new(m, h, -m), Vec3::new(-m, h, -m));
     push_quad(&mut v, &mut i, Vec3::new(-m, -h, -m), Vec3::new(m, -h, -m), Vec3::new(m, -h, m), Vec3::new(-m, -h, m));
 
-    // 12 beveled edges
     push_quad(&mut v, &mut i, Vec3::new(-m, m, h), Vec3::new(m, m, h), Vec3::new(m, h, m), Vec3::new(-m, h, m));
     push_quad(&mut v, &mut i, Vec3::new(m, m, -h), Vec3::new(-m, m, -h), Vec3::new(-m, h, -m), Vec3::new(m, h, -m));
     push_quad(&mut v, &mut i, Vec3::new(h, m, m), Vec3::new(h, m, -m), Vec3::new(m, h, -m), Vec3::new(m, h, m));
@@ -89,7 +88,6 @@ pub fn make_beveled_box(bevel: f32) -> MeshData {
     push_quad(&mut v, &mut i, Vec3::new(-m, -m, -h), Vec3::new(-h, -m, -m), Vec3::new(-h, m, -m), Vec3::new(-m, m, -h));
     push_quad(&mut v, &mut i, Vec3::new(-h, -m, m), Vec3::new(-m, -m, h), Vec3::new(-m, m, h), Vec3::new(-h, m, m));
 
-    // 8 chamfered corners
     push_tri(&mut v, &mut i, Vec3::new(m, m, h), Vec3::new(h, m, m), Vec3::new(m, h, m));
     push_tri(&mut v, &mut i, Vec3::new(h, m, -m), Vec3::new(m, m, -h), Vec3::new(m, h, -m));
     push_tri(&mut v, &mut i, Vec3::new(-m, m, -h), Vec3::new(-h, m, -m), Vec3::new(-m, h, -m));
@@ -114,22 +112,117 @@ pub fn make_cylinder(segs: u32) -> MeshData {
     make_lathe(&rings, segs, true, true)
 }
 
-/// Sculpted curved parabolic architect lamp shade (unit bounding box -0.5..0.5).
-pub fn make_lamp_dome(segs: u32) -> MeshData {
+/// Smooth unit sphere (diameter 1.0) for the Pixar lamp's warm frosted glass bulb & rounded brass caps.
+pub fn make_sphere(stacks: u32, slices: u32) -> MeshData {
+    let mut v = Vec::new();
+    let mut idx = Vec::new();
+    let r = 0.5_f32;
+    for i in 0..=stacks {
+        let phi = (i as f32 / stacks as f32) * std::f32::consts::PI;
+        let y = phi.cos();
+        let sin_p = phi.sin();
+        for j in 0..=slices {
+            let theta = (j as f32 / slices as f32) * std::f32::consts::TAU;
+            let n = Vec3::new(sin_p * theta.cos(), y, sin_p * theta.sin()).normalize();
+            v.push(Vertex {
+                pos: (n * r).to_array(),
+                norm: n.to_array(),
+            });
+        }
+    }
+    let stride = slices + 1;
+    for i in 0..stacks {
+        for j in 0..slices {
+            let a = i * stride + j;
+            let b = a + stride;
+            let c = b + 1;
+            let d = a + 1;
+            idx.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    MeshData { vertices: v, indices: idx }
+}
+
+/// Iconic Pixar Luxo Jr. flared bell lamp shade with stepped rear heat-vent cap,
+/// rolled bottom lip, and hollow reflective interior cavity!
+pub fn make_luxo_shade(segs: u32) -> MeshData {
+    // Lathe profile (y, radius) from inner ceiling -> inner cone -> rolled lip -> outer flared bell -> stepped vent cap
     let rings = [
-        (-0.48, 0.50),
-        (-0.34, 0.47),
-        (-0.12, 0.39),
-        (0.14, 0.27),
-        (0.36, 0.16),
-        (0.48, 0.10),
+        (0.18, 0.14),  // inner reflector neck
+        (-0.44, 0.455), // inner cone opening
+        (-0.495, 0.478), // rolled lip bottom inner
+        (-0.50, 0.498), // rolled lip bottom outer
+        (-0.46, 0.502), // rolled lip rim outer
+        (-0.22, 0.415), // lower flared bell
+        (0.06, 0.275),  // mid taper
+        (0.22, 0.185),  // upper cone shoulder
+        (0.24, 0.175),  // heat-vent step
+        (0.42, 0.165),  // cylindrical rear vent cap
+        (0.48, 0.135),  // rounded dome crown
+        (0.50, 0.08),   // top neck boss
     ];
     make_lathe(&rings, segs, true, false)
 }
 
-/// Sculpted glazed ceramic coffee mug with rounded bottom, hollow inner rim, and curved C-handle!
+/// True 3D helical coil spring along Y (-0.5..0.5) for the Pixar Luxo Jr. articulated tension arms!
+pub fn make_spring_coil(turns: u32, tube_segs: u32) -> MeshData {
+    let mut v = Vec::new();
+    let mut idx = Vec::new();
+    let path_segs = turns * 14;
+    let coil_r = 0.34_f32;
+    let wire_r = 0.095_f32;
+
+    for i in 0..=path_segs {
+        let t = i as f32 / path_segs as f32;
+        let a = t * turns as f32 * std::f32::consts::TAU;
+        let y = -0.5 + t;
+        let center = Vec3::new(a.cos() * coil_r, y, a.sin() * coil_r);
+        let radial = Vec3::new(a.cos(), 0.0, a.sin()).normalize();
+        let tangent = Vec3::new(-a.sin() * coil_r * std::f32::consts::TAU * turns as f32, 1.0, a.cos() * coil_r * std::f32::consts::TAU * turns as f32).normalize();
+        let binorm = tangent.cross(radial).normalize();
+        let norm_r = binorm.cross(tangent).normalize();
+
+        for j in 0..=tube_segs {
+            let b = (j as f32 / tube_segs as f32) * std::f32::consts::TAU;
+            let n = (norm_r * b.cos() + binorm * b.sin()).normalize();
+            let p = center + n * wire_r;
+            v.push(Vertex {
+                pos: p.to_array(),
+                norm: n.to_array(),
+            });
+        }
+    }
+
+    let stride = tube_segs + 1;
+    for i in 0..path_segs {
+        for j in 0..tube_segs {
+            let a = i * stride + j;
+            let b = a + stride;
+            let c = b + 1;
+            let d = a + 1;
+            idx.extend_from_slice(&[a, b, c, a, c, d]);
+        }
+    }
+    MeshData { vertices: v, indices: idx }
+}
+
+/// Sculpted Braun / Leica-style round recessed analog desk clock housing (facing +Y before rotation to +Z).
+pub fn make_clock_case(segs: u32) -> MeshData {
+    // Deep machined aluminum cylinder with chamfered back, crisp front bezel lip, and recessed dial well!
+    let rings = [
+        (-0.50, 0.44),
+        (-0.44, 0.49),
+        (0.36, 0.50),
+        (0.48, 0.485), // front bezel outer rim
+        (0.50, 0.465), // front bezel top edge
+        (0.47, 0.435), // inner bezel bevel down into dial
+        (0.30, 0.432), // inner dial wall
+    ];
+    make_lathe(&rings, segs, false, true)
+}
+
+/// Sculpted glazed ceramic coffee mug with rounded bottom, hollow inner rim, and curved C-handle.
 pub fn make_ceramic_mug(segs: u32) -> MeshData {
-    // Lathe profile: outer wall -> rounded top lip -> inner wall down to coffee level
     let rings = [
         (-0.50, 0.38),
         (-0.44, 0.45),
@@ -142,7 +235,6 @@ pub fn make_ceramic_mug(segs: u32) -> MeshData {
     ];
     let mut mesh = make_lathe(&rings, segs, false, true);
 
-    // Add true curved torus-arc handle on +X side!
     let arc_segs = 14u32;
     let tube_segs = 10u32;
     let tube_r = 0.055_f32;
@@ -183,8 +275,7 @@ pub fn make_ceramic_mug(segs: u32) -> MeshData {
     mesh
 }
 
-/// Sculpted hardcover book/folder binder with a TRUE SMOOTHLY CURVED FRONT SPINE (+Z)!
-/// Bounded in (-0.5..0.5) along X, Y, Z.
+/// Sculpted hardcover book/folder binder with a TRUE SMOOTHLY CURVED FRONT SPINE (+Z).
 pub fn make_curved_binder() -> MeshData {
     let mut v = Vec::new();
     let mut idx = Vec::new();
@@ -193,15 +284,14 @@ pub fn make_curved_binder() -> MeshData {
     let hh = 0.5_f32;
     let back_z = -0.5_f32;
     let spine_base_z = 0.36_f32;
-    let spine_bulge = 0.14_f32; // Smooth rounded book spine bulging to +0.50!
+    let spine_bulge = 0.14_f32;
     let segs = 12u32;
 
-    // 1) Smooth curved front spine (+Z) with continuous Phong normals
     let base_spine = v.len() as u32;
     for i in 0..=segs {
-        let t = i as f32 / segs as f32; // 0 = left (-hw), 1 = right (+hw)
+        let t = i as f32 / segs as f32;
         let x = -hw + t * (2.0 * hw);
-        let ang = (t - 0.5) * std::f32::consts::PI; // -pi/2 .. +pi/2
+        let ang = (t - 0.5) * std::f32::consts::PI;
         let z = spine_base_z + ang.cos() * spine_bulge;
         let nx = ang.sin() * 0.72;
         let nz = ang.cos().max(0.25);
@@ -218,16 +308,10 @@ pub fn make_curved_binder() -> MeshData {
         idx.extend_from_slice(&[a, b, c, a, c, d]);
     }
 
-    // 2) Left, right, back, top, bottom flat faces meeting the curved spine cleanly
-    // Right (+X)
     push_quad(&mut v, &mut idx, Vec3::new(hw, -hh, spine_base_z), Vec3::new(hw, -hh, back_z), Vec3::new(hw, hh, back_z), Vec3::new(hw, hh, spine_base_z));
-    // Left (-X)
     push_quad(&mut v, &mut idx, Vec3::new(-hw, -hh, back_z), Vec3::new(-hw, -hh, spine_base_z), Vec3::new(-hw, hh, spine_base_z), Vec3::new(-hw, hh, back_z));
-    // Back (-Z)
     push_quad(&mut v, &mut idx, Vec3::new(hw, -hh, back_z), Vec3::new(-hw, -hh, back_z), Vec3::new(-hw, hh, back_z), Vec3::new(hw, hh, back_z));
-    // Top (+Y) main rect + fan cap under curved spine
     push_quad(&mut v, &mut idx, Vec3::new(-hw, hh, spine_base_z), Vec3::new(hw, hh, spine_base_z), Vec3::new(hw, hh, back_z), Vec3::new(-hw, hh, back_z));
-    // Bottom (-Y)
     push_quad(&mut v, &mut idx, Vec3::new(-hw, -hh, back_z), Vec3::new(hw, -hh, back_z), Vec3::new(hw, -hh, spine_base_z), Vec3::new(-hw, -hh, spine_base_z));
 
     for i in 0..segs {

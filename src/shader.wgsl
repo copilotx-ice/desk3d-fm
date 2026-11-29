@@ -305,17 +305,96 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let bump = (fibers - 0.5) * 0.055;
         N = normalize(N + vec3<f32>(bump * 0.4, 0.0, bump));
     }
-    // 2 = Pebbled Matte Leather Desk Mat + Saddle-Stitch Border
+    // 2 = Professional Self-Healing Architect Cutting Mat (美工切割垫板 — OLFA / Tamiya style!)
     else if (mat_type == 2) {
-        let pebble = fbm(in.world_pos.xz * 26.0);
-        albedo *= (0.91 + pebble * 0.16);
-        roughness = clamp(0.74 + (pebble - 0.5) * 0.18, 0.55, 0.95);
-        N = normalize(N + vec3<f32>((pebble - 0.5) * 0.06, 0.0, (0.5 - pebble) * 0.06));
-        let ex = abs(in.local_pos.x);
-        let ez = abs(in.local_pos.z);
-        if ((ex > 0.478 && ex < 0.484 && ez < 0.484) || (ez > 0.470 && ez < 0.480 && ex < 0.484)) {
-            let stitch = step(0.42, fract((in.world_pos.x + in.world_pos.z) * 7.0));
-            albedo = mix(albedo, albedo + vec3<f32>(0.14, 0.12, 0.10), stitch * 0.68);
+        // Subtle self-healing matte PVC rubber micro-grain + faint surface knife-score texture
+        let rubber = fbm(in.world_pos.xz * 34.0);
+        let micro_cut = vnoise(vec2<f32>(in.world_pos.x * 55.0 + in.world_pos.z * 12.0, in.world_pos.z * 4.0));
+        albedo *= (0.93 + rubber * 0.12 - micro_cut * 0.03);
+        roughness = clamp(0.76 + (rubber - 0.5) * 0.14, 0.60, 0.92);
+        N = normalize(N + vec3<f32>((rubber - 0.5) * 0.035, 0.0, (0.5 - rubber) * 0.035));
+
+        if (N.y > 0.65) {
+            // Convert local coordinates (-0.5..0.5) into authentic metric cutting-mat cm grid (84cm x 40cm)
+            let p = vec2<f32>(in.local_pos.x * 84.0, in.local_pos.z * 40.0);
+            let fw = max(fwidth(p), vec2<f32>(0.02));
+            let in_grid = abs(p.x) <= 38.0 && abs(p.y) <= 17.5;
+            let ink_col = in.color2_rough.rgb; // Crisp printed pale mint / off-white drafting ink
+
+            var ink = 0.0;
+
+            // A) Outer double calibration frame border
+            let dx_frame = abs(abs(p.x) - 38.0);
+            let dy_frame = abs(abs(p.y) - 17.5);
+            let border_x = (1.0 - smoothstep(0.08, 0.08 + fw.x * 1.4, dx_frame)) * step(abs(p.y), 17.65);
+            let border_y = (1.0 - smoothstep(0.08, 0.08 + fw.y * 1.4, dy_frame)) * step(abs(p.x), 38.15);
+            ink = max(ink, max(border_x, border_y) * 0.85);
+
+            if (in_grid) {
+                // B) 1cm minor grid lines
+                let g1 = abs(fract(p + 0.5) - 0.5);
+                let line1_x = 1.0 - smoothstep(0.028, 0.028 + fw.x * 1.2, g1.x);
+                let line1_y = 1.0 - smoothstep(0.028, 0.028 + fw.y * 1.2, g1.y);
+                ink = max(ink, max(line1_x, line1_y) * 0.24);
+
+                // C) 5cm bold major grid lines
+                let g5 = abs(fract(p / 5.0 + 0.5) - 0.5) * 5.0;
+                let line5_x = 1.0 - smoothstep(0.055, 0.055 + fw.x * 1.3, g5.x);
+                let line5_y = 1.0 - smoothstep(0.055, 0.055 + fw.y * 1.3, g5.y);
+                ink = max(ink, max(line5_x, line5_y) * 0.56);
+
+                // D) Center horizontal & vertical datum axis lines
+                let axis_x = 1.0 - smoothstep(0.06, 0.06 + fw.y * 1.2, abs(p.y));
+                let axis_y = 1.0 - smoothstep(0.06, 0.06 + fw.x * 1.2, abs(p.x));
+                ink = max(ink, max(axis_x, axis_y) * 0.42);
+
+                // E) Classic 30°, 45°, 60° diagonal protractor cutting guide rays from bottom-center
+                let origin = vec2<f32>(0.0, 17.5);
+                let rel = p - origin;
+                let r_dist = length(rel);
+                if (r_dist > 1.2 && r_dist < 30.0) {
+                    let ang = abs(atan2(rel.x, -rel.y)); // 0 = straight up, pi/4 = 45 deg
+                    let d30 = abs(ang - 0.5235988) * r_dist;
+                    let d45 = abs(ang - 0.7853982) * r_dist;
+                    let d60 = abs(ang - 1.0471976) * r_dist;
+                    let d_ray = min(d30, min(d45, d60));
+                    let dash = step(0.35, fract(r_dist * 0.85));
+                    let ray_line = (1.0 - smoothstep(0.045, 0.045 + length(fw) * 1.1, d_ray)) * dash;
+                    ink = max(ink, ray_line * 0.46);
+                }
+
+                // F) Subtle protractor arc + center registration target circle
+                let arc_d = abs(r_dist - 12.0);
+                let arc_line = 1.0 - smoothstep(0.045, 0.045 + length(fw) * 1.1, arc_d);
+                ink = max(ink, arc_line * 0.34);
+
+                let center_ring = abs(length(p) - 4.0);
+                let ring_line = 1.0 - smoothstep(0.04, 0.04 + length(fw) * 1.1, center_ring);
+                ink = max(ink, ring_line * 0.32);
+
+                // G) Precision millimeter ruler tick marks along top & bottom edges (every 0.25cm)
+                if (abs(p.y) > 16.45) {
+                    let tick_u = abs(fract(p.x * 4.0 + 0.5) - 0.5) * 0.25;
+                    let is_half = step(abs(fract(p.x * 2.0 + 0.5) - 0.5), 0.12);
+                    let tick_len = mix(0.45, 0.78, is_half);
+                    if (abs(p.y) > 17.5 - tick_len) {
+                        let t_line = 1.0 - smoothstep(0.022, 0.022 + fw.x * 1.1, tick_u);
+                        ink = max(ink, t_line * 0.65);
+                    }
+                }
+                // Ruler ticks along left & right edges
+                if (abs(p.x) > 36.95) {
+                    let tick_v = abs(fract(p.y * 4.0 + 0.5) - 0.5) * 0.25;
+                    let is_half = step(abs(fract(p.y * 2.0 + 0.5) - 0.5), 0.12);
+                    let tick_len = mix(0.45, 0.78, is_half);
+                    if (abs(p.x) > 38.0 - tick_len) {
+                        let t_line = 1.0 - smoothstep(0.022, 0.022 + fw.y * 1.1, tick_v);
+                        ink = max(ink, t_line * 0.65);
+                    }
+                }
+            }
+
+            albedo = mix(albedo, ink_col, clamp(ink, 0.0, 0.90));
         }
     }
     // 3 = Archival Printed Document Page (with warm paper tooth)

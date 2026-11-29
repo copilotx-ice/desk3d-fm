@@ -1,7 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::Local;
 use egui::{Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Pos2, Rect, Stroke, Vec2};
 use glam::{Vec2 as GVec2, Vec3};
 
@@ -242,19 +241,7 @@ pub fn draw_hud(
         );
     }
 
-    // Live Local Clock on the 3D Desk Clock OLED screen
-    if let Some((clk_pos, _)) = camera.project_to_screen(Vec3::new(5.01, 0.50, -1.52), logical_size) {
-        let now_str = Local::now().format("%H:%M").to_string();
-        painter.text(
-            Pos2::new(clk_pos.x, clk_pos.y),
-            Align2::CENTER_CENTER,
-            now_str,
-            FontId::monospace(13.0),
-            Color32::from_rgba_unmultiplied(165, 232, 255, 225),
-        );
-    }
-
-    // 3D Trash Can label
+    // 3D Trash Can label (Clock now uses real 3D physical moving hands!)
     if let Some((tr_pos, _)) = camera.project_to_screen(Vec3::new(TRASH_POS.x, 1.04, TRASH_POS.z), logical_size) {
         let (txt, col) = if drag_over_trash {
             ("松手移入废纸篓", Color32::from_rgb(255, 130, 140))
