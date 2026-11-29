@@ -1,3 +1,4 @@
+#[cfg(not(target_os = "macos"))]
 use winit::dpi::LogicalSize;
 use winit::window::Window;
 

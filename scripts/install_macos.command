@@ -29,7 +29,10 @@ cat > "$PLIST" << 'EOF'
   <string>com.leeice1989.desk3d-fm</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Applications/DESK-3D.app/Contents/MacOS/desk3d-fm</string>
+    <string>/usr/bin/open</string>
+    <string>-g</string>
+    <string>-a</string>
+    <string>/Applications/DESK-3D.app</string>
   </array>
   <key>LimitLoadToSessionType</key>
   <string>Aqua</string>
@@ -41,6 +44,7 @@ cat > "$PLIST" << 'EOF'
 </plist>
 EOF
 
-launchctl load -w "$PLIST"
+launchctl bootout "gui/$(id -u)" "$PLIST" 2>/dev/null || true
+launchctl bootstrap "gui/$(id -u)" "$PLIST" 2>/dev/null || open -g -a "$APP_DST"
 echo "✓ 安装完成！DESK-3D 已无 Dock 图标、无窗口边框常驻在你的 macOS 桌面层，并已配置开机自启。"
 echo "  （如需卸载恢复默认桌面，随时运行 同目录下的 卸载恢复原桌面.command）"
