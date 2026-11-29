@@ -31,6 +31,8 @@ cat > "$PLIST" << 'EOF'
   <array>
     <string>/Applications/DESK-3D.app/Contents/MacOS/desk3d-fm</string>
   </array>
+  <key>LimitLoadToSessionType</key>
+  <string>Aqua</string>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>

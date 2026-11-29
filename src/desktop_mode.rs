@@ -56,16 +56,75 @@ pub fn configure_process_as_system_agent() {
         if let Some(cls) = AnyClass::get(c"NSApplication") {
             let app: *mut AnyObject = msg_send![cls, sharedApplication];
             if !app.is_null() {
-                // NSApplicationActivationPolicyAccessory = 1 (No Dock icon, no Cmd+Tab)
-                let policy: isize = 1;
+                let policy: isize = 1; // NSApplicationActivationPolicyAccessory
                 let _: bool = msg_send![app, setActivationPolicy: policy];
             }
         }
     }
 }
 
-/// Mount or detach the 3D Study Desk on the OS System Desktop layer covering 100% of the screen.
-pub fn set_desktop_embedded_mode(window: &Window, enabled: bool) -> Result<(), String> {
+/// Pick the best default monitor index (prefers the largest connected display, e.g. external 2K/4K screen).
+pub fn default_screen_index() -> usize {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        use objc2::msg_send;
+        use objc2::runtime::{AnyClass, AnyObject};
+        let Some(scr_cls) = AnyClass::get(c"NSScreen") else {
+            return 0;
+        };
+        let screens: *mut AnyObject = msg_send![scr_cls, screens];
+        if screens.is_null() {
+            return 0;
+        }
+        let count: usize = msg_send![screens, count];
+        let mut best_idx = 0usize;
+        let mut best_area = 0.0_f64;
+        for i in 0..count {
+            let scr: *mut AnyObject = msg_send![screens, objectAtIndex: i];
+            if !scr.is_null() {
+                let frame: NSRect = msg_send![scr, frame];
+                let area = frame.size.width * frame.size.height;
+                if area > best_area {
+                    best_area = area;
+                    best_idx = i;
+                }
+            }
+        }
+        best_idx
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        0
+    }
+}
+
+pub fn screen_count() -> usize {
+    #[cfg(target_os = "macos")]
+    unsafe {
+        use objc2::msg_send;
+        use objc2::runtime::{AnyClass, AnyObject};
+        let Some(scr_cls) = AnyClass::get(c"NSScreen") else {
+            return 1;
+        };
+        let screens: *mut AnyObject = msg_send![scr_cls, screens];
+        if screens.is_null() {
+            return 1;
+        }
+        let count: usize = msg_send![screens, count];
+        count.max(1)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        1
+    }
+}
+
+/// Mount or detach the 3D Study Desk on the OS System Desktop layer covering 100% of the chosen display.
+pub fn set_desktop_embedded_mode(
+    window: &Window,
+    enabled: bool,
+    screen_idx: usize,
+) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         use objc2::msg_send;
@@ -87,36 +146,40 @@ pub fn set_desktop_embedded_mode(window: &Window, enabled: bool) -> Result<(), S
             }
 
             if enabled {
-                // kCGDesktopIconWindowLevelKey = 18 -> sits cleanly on the Desktop layer
-                // strictly below all normal windows, Dock, and Menu Bar, while staying interactive!
                 let desktop_level: isize = (CGWindowLevelForKey(18) + 1) as isize;
                 // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | IgnoresCycle (1<<6)
                 let behavior: usize = (1 << 0) | (1 << 4) | (1 << 6);
 
-                // Fetch exact full monitor frame from NSScreen (includes area behind Menu Bar & Dock!)
-                let mut screen: *mut AnyObject = msg_send![ns_window, screen];
-                if screen.is_null() {
-                    if let Some(scr_cls) = AnyClass::get(c"NSScreen") {
-                        screen = msg_send![scr_cls, mainScreen];
+                let mut target_screen: *mut AnyObject = std::ptr::null_mut();
+                if let Some(scr_cls) = AnyClass::get(c"NSScreen") {
+                    let screens: *mut AnyObject = msg_send![scr_cls, screens];
+                    if !screens.is_null() {
+                        let count: usize = msg_send![screens, count];
+                        if count > 0 {
+                            let idx = screen_idx % count;
+                            target_screen = msg_send![screens, objectAtIndex: idx];
+                        }
+                    }
+                    if target_screen.is_null() {
+                        target_screen = msg_send![scr_cls, mainScreen];
                     }
                 }
 
                 window.set_decorations(false);
-                // NSWindowStyleMaskBorderless = 0
-                let borderless: usize = 0;
+                let borderless: usize = 0; // NSWindowStyleMaskBorderless
                 let _: () = msg_send![ns_window, setStyleMask: borderless];
                 let _: () = msg_send![ns_window, setLevel: desktop_level];
                 let _: () = msg_send![ns_window, setCollectionBehavior: behavior];
                 let _: () = msg_send![ns_window, setHasShadow: false];
                 let _: () = msg_send![ns_window, setMovable: false];
 
-                if !screen.is_null() {
-                    let frame: NSRect = msg_send![screen, frame];
+                if !target_screen.is_null() {
+                    let frame: NSRect = msg_send![target_screen, frame];
                     let _: () = msg_send![ns_window, setFrame: frame, display: true];
-                    let _ = window.request_inner_size(LogicalSize::new(frame.size.width, frame.size.height));
                 }
+                // Crucial under launchd/LSUIElement: force desktop-layer window onscreen immediately!
+                let _: () = msg_send![ns_window, orderFrontRegardless];
             } else {
-                // Titled (1) | Closable (2) | Miniaturizable (4) | Resizable (8) = 15
                 let normal_mask: usize = 1 | 2 | 4 | 8;
                 let normal_level: isize = 0;
                 let normal_behavior: usize = 0;
@@ -132,6 +195,7 @@ pub fn set_desktop_embedded_mode(window: &Window, enabled: bool) -> Result<(), S
                     size: NSSize { width: 1360.0, height: 860.0 },
                 };
                 let _: () = msg_send![ns_window, setFrame: frame, display: true];
+                let _: () = msg_send![ns_window, orderFrontRegardless];
             }
         }
         Ok(())
@@ -147,6 +211,7 @@ pub fn set_desktop_embedded_mode(window: &Window, enabled: bool) -> Result<(), S
             WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
         };
 
+        let _ = screen_idx;
         let handle = window
             .window_handle()
             .map_err(|e| format!("无法获取 Win32 句柄: {e}"))?;
@@ -187,6 +252,7 @@ pub fn set_desktop_embedded_mode(window: &Window, enabled: bool) -> Result<(), S
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
+        let _ = screen_idx;
         window.set_decorations(!enabled);
         if enabled {
             if let Some(mon) = window.primary_monitor().or_else(|| window.current_monitor()) {
@@ -200,7 +266,6 @@ pub fn set_desktop_embedded_mode(window: &Window, enabled: bool) -> Result<(), S
     }
 }
 
-/// On Windows, keep the desktop-layer HWND cleanly behind all normal windows after interaction.
 pub fn enforce_desktop_z_order(window: &Window, desktop_mode: bool) {
     #[cfg(target_os = "windows")]
     if desktop_mode {

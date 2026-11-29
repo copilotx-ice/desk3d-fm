@@ -15,6 +15,7 @@ pub enum UiAction {
     SetMaterial(DeskMaterial),
     ToggleLamp,
     ToggleDesktopMode,
+    CycleScreen,
     SetCameraPreset(CameraPreset),
     TidyDesk,
     NewFolder,
@@ -414,11 +415,14 @@ pub fn draw_hud(
                             if ui.button("刷新").clicked() {
                                 actions.push(UiAction::Refresh);
                             }
-                            let mode_txt = if desktop_mode { "切为普通窗口" } else { "嵌入系统桌面" };
+                            if desktop_mode && ui.button("切换屏幕").clicked() {
+                                actions.push(UiAction::CycleScreen);
+                            }
+                            let mode_txt = if desktop_mode { "窗口" } else { "嵌入桌面" };
                             if ui.button(mode_txt).clicked() {
                                 actions.push(UiAction::ToggleDesktopMode);
                             }
-                            if ui.button("退出服务").clicked() {
+                            if ui.button("退出").clicked() {
                                 actions.push(UiAction::QuitApp);
                             }
                         });

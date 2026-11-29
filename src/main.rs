@@ -55,6 +55,7 @@ struct GpuApp {
     lamp_on: f32,
     target_lamp: f32,
     desktop_mode: bool,
+    screen_idx: usize,
     menu_open: bool,
     should_quit: bool,
     search_query: String,
@@ -74,13 +75,10 @@ impl GpuApp {
     fn new(window: Arc<Window>) -> Self {
         // Configure system-level full-screen desktop frame BEFORE querying inner_size & creating Metal surface!
         let desktop_mode = !std::env::args().any(|a| a == "--window");
+        let screen_idx = desktop_mode::default_screen_index();
         if desktop_mode {
             desktop_mode::configure_process_as_system_agent();
-            let _ = desktop_mode::set_desktop_embedded_mode(&window, true);
-        }
-        window.set_visible(true);
-        if desktop_mode {
-            let _ = desktop_mode::set_desktop_embedded_mode(&window, true);
+            let _ = desktop_mode::set_desktop_embedded_mode(&window, true, screen_idx);
         }
 
         let size = window.inner_size();
@@ -163,6 +161,7 @@ impl GpuApp {
             lamp_on: 1.0,
             target_lamp: 1.0,
             desktop_mode,
+            screen_idx,
             menu_open: false,
             should_quit: false,
             search_query: String::new(),
@@ -274,16 +273,25 @@ impl GpuApp {
                 }
                 UiAction::ToggleDesktopMode => {
                     let next = !self.desktop_mode;
-                    match desktop_mode::set_desktop_embedded_mode(&self.window, next) {
+                    match desktop_mode::set_desktop_embedded_mode(&self.window, next, self.screen_idx) {
                         Ok(()) => {
                             self.desktop_mode = next;
                             self.show_toast(if next {
-                                "已嵌入系统桌面层（所有普通窗口都会悬浮在其上方，点右上角可切回窗口）"
+                                "已嵌入系统桌面层（所有普通窗口浮于上方）"
                             } else {
                                 "已恢复普通窗口模式"
                             });
                         }
                         Err(e) => self.show_toast(e),
+                    }
+                }
+                UiAction::CycleScreen => {
+                    let cnt = desktop_mode::screen_count();
+                    self.screen_idx = (self.screen_idx + 1) % cnt.max(1);
+                    if let Err(e) = desktop_mode::set_desktop_embedded_mode(&self.window, true, self.screen_idx) {
+                        self.show_toast(e);
+                    } else {
+                        self.show_toast(format!("已切换至显示器 #{}", self.screen_idx + 1));
                     }
                 }
                 UiAction::SetCameraPreset(p) => self.camera.set_preset(p),
@@ -679,7 +687,7 @@ impl ApplicationHandler for AppRunner {
             let attrs = Window::default_attributes()
                 .with_title("DESK // OS 3D")
                 .with_decorations(windowed)
-                .with_visible(false)
+                .with_visible(true)
                 .with_inner_size(LogicalSize::new(1360.0, 860.0));
             let win = Arc::new(event_loop.create_window(attrs).expect("create window"));
             self.app = Some(GpuApp::new(win));
