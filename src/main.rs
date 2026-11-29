@@ -1,0 +1,738 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod camera;
+mod desktop_mode;
+mod fs_engine;
+mod mesh;
+mod renderer;
+mod ui;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+
+use glam::Vec2;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::keyboard::{KeyCode, PhysicalKey};
+use winit::window::{CursorIcon, Window, WindowId};
+
+use crate::camera::{ray_aabb, StudioCamera, MAT_TOP_Y};
+use crate::fs_engine::{tidy_items, DeskItem, FileKind, FsEngine, SHELF_Z};
+use crate::renderer::{DeskMaterial, DeskRenderer, RenderStateInfo, TRASH_POS};
+use crate::ui::{configure_style, draw_hud, install_cjk_fonts, UiAction};
+
+struct DragState {
+    item_idx: usize,
+    off_x: f32,
+    off_z: f32,
+    start_px: Vec2,
+    last_x: f32,
+    last_z: f32,
+    moved: bool,
+    over_folder_id: Option<String>,
+    over_trash: bool,
+}
+
+struct GpuApp {
+    window: Arc<Window>,
+    surface: wgpu::Surface<'static>,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    config: wgpu::SurfaceConfiguration,
+    renderer: DeskRenderer,
+
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+
+    fs: FsEngine,
+    items: Vec<DeskItem>,
+    camera: StudioCamera,
+    material: DeskMaterial,
+    lamp_on: f32,
+    target_lamp: f32,
+    desktop_mode: bool,
+    search_query: String,
+
+    cursor_logical: Vec2,
+    hovered_id: Option<String>,
+    selected_id: Option<String>,
+    drag_obj: Option<DragState>,
+    last_click: Option<(String, Instant)>,
+
+    toast: Option<(String, Instant)>,
+    start_time: Instant,
+    last_frame: Instant,
+}
+
+impl GpuApp {
+    fn new(window: Arc<Window>) -> Self {
+        let size = window.inner_size();
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
+        let surface = instance
+            .create_surface(window.clone())
+            .expect("create wgpu surface");
+
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        }))
+        .expect("find compatible GPU adapter");
+
+        let (device, queue) = pollster::block_on(adapter.request_device(
+            &wgpu::DeviceDescriptor {
+                label: Some("desk3d-device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::default(),
+                memory_hints: wgpu::MemoryHints::Performance,
+            },
+            None,
+        ))
+        .expect("create wgpu device");
+
+        let caps = surface.get_capabilities(&adapter);
+        let surface_format = caps
+            .formats
+            .iter()
+            .copied()
+            .find(|f| f.is_srgb())
+            .unwrap_or(caps.formats[0]);
+
+        let config = wgpu::SurfaceConfiguration {
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            format: surface_format,
+            width: size.width.max(1),
+            height: size.height.max(1),
+            present_mode: wgpu::PresentMode::AutoVsync,
+            alpha_mode: caps.alpha_modes[0],
+            view_formats: vec![],
+            desired_maximum_frame_latency: 2,
+        };
+        surface.configure(&device, &config);
+
+        let renderer = DeskRenderer::new(&device, surface_format, config.width, config.height);
+
+        let egui_ctx = egui::Context::default();
+        install_cjk_fonts(&egui_ctx);
+        configure_style(&egui_ctx);
+
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+        let egui_renderer = egui_wgpu::Renderer::new(&device, surface_format, None, 1, false);
+
+        let fs = FsEngine::new();
+        let items = fs.scan_current(true).unwrap_or_default();
+        let start_as_desktop = std::env::args().any(|a| a == "--desktop");
+        if start_as_desktop {
+            let _ = desktop_mode::set_desktop_embedded_mode(&window, true);
+        }
+
+        Self {
+            window,
+            surface,
+            device,
+            queue,
+            config,
+            renderer,
+            egui_ctx,
+            egui_state,
+            egui_renderer,
+            fs,
+            items,
+            camera: StudioCamera::new(),
+            material: DeskMaterial::Walnut,
+            lamp_on: 1.0,
+            target_lamp: 1.0,
+            desktop_mode: start_as_desktop,
+            search_query: String::new(),
+            cursor_logical: Vec2::ZERO,
+            hovered_id: None,
+            selected_id: None,
+            drag_obj: None,
+            last_click: None,
+            toast: None,
+            start_time: Instant::now(),
+            last_frame: Instant::now(),
+        }
+    }
+
+    fn logical_size(&self) -> Vec2 {
+        let sf = self.window.scale_factor() as f32;
+        Vec2::new(
+            (self.config.width as f32 / sf).max(1.0),
+            (self.config.height as f32 / sf).max(1.0),
+        )
+    }
+
+    fn show_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now()));
+    }
+
+    fn reload_dir(&mut self, drop_anim: bool) {
+        match self.fs.scan_current(drop_anim) {
+            Ok(list) => {
+                self.items = list;
+                self.selected_id = None;
+                self.hovered_id = None;
+                self.drag_obj = None;
+            }
+            Err(err) => self.show_toast(err),
+        }
+    }
+
+    fn navigate_to(&mut self, dir: PathBuf) {
+        if dir.is_dir() {
+            self.fs.current_dir = dir;
+            self.search_query.clear();
+            self.reload_dir(true);
+        }
+    }
+
+    fn go_up(&mut self) {
+        if let Some(parent) = self.fs.current_dir.parent().map(|p| p.to_path_buf()) {
+            self.navigate_to(parent);
+        }
+    }
+
+    /// True 3D ray-AABB picking across BOTH wall-shelf folders and desk files!
+    fn pick_item(&self, screen_pos: Vec2, exclude_idx: Option<usize>, folders_only: bool) -> Option<usize> {
+        let (ro, rd) = self.camera.screen_ray(screen_pos, self.logical_size());
+        let mut best: Option<(usize, f32)> = None;
+        for (i, item) in self.items.iter().enumerate() {
+            if exclude_idx == Some(i) {
+                continue;
+            }
+            if folders_only && item.kind != FileKind::Dir {
+                continue;
+            }
+            let (bmin, bmax) = item.world_aabb();
+            if let Some(t) = ray_aabb(ro, rd, bmin, bmax) {
+                if best.map(|b| t < b.1).unwrap_or(true) {
+                    best = Some((i, t));
+                }
+            }
+        }
+        best.map(|b| b.0)
+    }
+
+    fn open_item_by_id(&mut self, id: &str) {
+        let Some(item) = self.items.iter().find(|it| it.id == id).cloned() else {
+            return;
+        };
+        if item.kind == FileKind::Dir {
+            self.navigate_to(item.path);
+            self.show_toast(format!("已进入「{}」", item.name));
+        } else if let Err(e) = self.fs.open_item(&item.path) {
+            self.show_toast(e);
+        } else {
+            self.show_toast(format!("已打开 {}", item.name));
+        }
+    }
+
+    fn trash_item_by_id(&mut self, id: &str) {
+        let Some(item) = self.items.iter().find(|it| it.id == id).cloned() else {
+            return;
+        };
+        match self.fs.trash_item(&item.path) {
+            Ok(()) => {
+                self.reload_dir(false);
+                self.show_toast(format!("已移入系统废纸篓: {}", item.name));
+            }
+            Err(e) => self.show_toast(e),
+        }
+    }
+
+    fn handle_ui_actions(&mut self, actions: Vec<UiAction>) {
+        for act in actions {
+            match act {
+                UiAction::Navigate(p) => self.navigate_to(p),
+                UiAction::GoUp => self.go_up(),
+                UiAction::SetMaterial(m) => self.material = m,
+                UiAction::ToggleLamp => {
+                    self.target_lamp = if self.target_lamp > 0.5 { 0.0 } else { 1.0 };
+                }
+                UiAction::ToggleDesktopMode => {
+                    let next = !self.desktop_mode;
+                    match desktop_mode::set_desktop_embedded_mode(&self.window, next) {
+                        Ok(()) => {
+                            self.desktop_mode = next;
+                            self.show_toast(if next {
+                                "已嵌入系统桌面层（所有普通窗口都会悬浮在其上方，点右上角可切回窗口）"
+                            } else {
+                                "已恢复普通窗口模式"
+                            });
+                        }
+                        Err(e) => self.show_toast(e),
+                    }
+                }
+                UiAction::SetCameraPreset(p) => self.camera.set_preset(p),
+                UiAction::TidyDesk => {
+                    tidy_items(&mut self.items);
+                    for it in &self.items {
+                        if it.kind != FileKind::Dir {
+                            self.fs.layouts.set(&self.fs.current_dir, &it.name, it.tx, it.tz, it.rot);
+                        }
+                    }
+                    self.fs.layouts.save();
+                    self.show_toast("书架与桌面已整理完毕");
+                }
+                UiAction::NewFolder => match self.fs.create_folder("新建文件夹") {
+                    Ok(p) => {
+                        self.reload_dir(false);
+                        self.show_toast(format!(
+                            "已在书架新增: {}",
+                            p.file_name().unwrap_or_default().to_string_lossy()
+                        ));
+                    }
+                    Err(e) => self.show_toast(e),
+                },
+                UiAction::Refresh => {
+                    self.reload_dir(false);
+                    self.show_toast("已刷新当前目录");
+                }
+                UiAction::OpenSelected => {
+                    if let Some(id) = self.selected_id.clone() {
+                        self.open_item_by_id(&id);
+                    }
+                }
+                UiAction::TrashSelected => {
+                    if let Some(id) = self.selected_id.clone() {
+                        self.trash_item_by_id(&id);
+                    }
+                }
+                UiAction::ClearSelection => self.selected_id = None,
+            }
+        }
+    }
+
+    fn resize(&mut self, new_size: winit::dpi::PhysicalSize<u32>) {
+        if new_size.width == 0 || new_size.height == 0 {
+            return;
+        }
+        self.config.width = new_size.width;
+        self.config.height = new_size.height;
+        self.surface.configure(&self.device, &self.config);
+        self.renderer.resize(&self.device, new_size.width, new_size.height);
+    }
+
+    fn handle_pointer_down(&mut self, button: MouseButton) {
+        if button != MouseButton::Left {
+            return;
+        }
+        let Some(idx) = self.pick_item(self.cursor_logical, None, false) else {
+            self.selected_id = None;
+            return;
+        };
+
+        // Folders on wall shelves are clicked/double-clicked to open (fixed neatly on shelves);
+        // Desk files can be freely picked up and dragged onto desk spots, shelf folders, or trash!
+        if self.items[idx].kind == FileKind::Dir {
+            let item = self.items[idx].clone();
+            let now = Instant::now();
+            let is_dbl = self
+                .last_click
+                .as_ref()
+                .map(|(lid, t)| lid == &item.id && now.duration_since(*t).as_millis() < 360)
+                .unwrap_or(false);
+            if is_dbl {
+                self.last_click = None;
+                self.open_item_by_id(&item.id);
+            } else {
+                self.selected_id = Some(item.id.clone());
+                self.last_click = Some((item.id, now));
+            }
+            return;
+        }
+
+        if let Some(pt) = self.camera.screen_to_desk_plane(self.cursor_logical, self.logical_size()) {
+            let it = &self.items[idx];
+            self.drag_obj = Some(DragState {
+                item_idx: idx,
+                off_x: it.x - pt.x,
+                off_z: it.z - pt.z,
+                start_px: self.cursor_logical,
+                last_x: it.x,
+                last_z: it.z,
+                moved: false,
+                over_folder_id: None,
+                over_trash: false,
+            });
+            self.window.set_cursor(CursorIcon::Grabbing);
+        }
+    }
+
+    fn handle_pointer_move(&mut self, pos_logical: Vec2) {
+        self.cursor_logical = pos_logical;
+
+        if let Some(mut d) = self.drag_obj.take() {
+            if (pos_logical - d.start_px).length() > 5.0 {
+                d.moved = true;
+            }
+            if d.moved {
+                // First check if the user is aiming the dragged file directly at a WALL-SHELF FOLDER!
+                if let Some(f_idx) = self.pick_item(pos_logical, Some(d.item_idx), true) {
+                    let fx = self.items[f_idx].x;
+                    let fy = self.items[f_idx].base_y + 0.45 - MAT_TOP_Y;
+                    let fz = self.items[f_idx].z + 0.92;
+                    let fid = self.items[f_idx].id.clone();
+                    if let Some(item) = self.items.get_mut(d.item_idx) {
+                        item.tx = fx;
+                        item.ty = fy;
+                        item.tz = fz;
+                        item.tilt_x = 0.0;
+                        item.tilt_z = 0.0;
+                    }
+                    d.over_folder_id = Some(fid);
+                    d.over_trash = false;
+                } else if let Some(pt) = self.camera.screen_to_desk_plane(pos_logical, self.logical_size()) {
+                    let nx = (pt.x + d.off_x).clamp(-4.8, 4.9);
+                    let nz = (pt.z + d.off_z).clamp(-1.85, 2.25);
+                    if let Some(item) = self.items.get_mut(d.item_idx) {
+                        item.tilt_z = (-(nx - d.last_x) * 0.85).clamp(-0.28, 0.28);
+                        item.tilt_x = ((nz - d.last_z) * 0.85).clamp(-0.28, 0.28);
+                        item.tx = nx;
+                        item.tz = nz;
+                        item.ty = 0.42;
+                    }
+                    d.last_x = nx;
+                    d.last_z = nz;
+                    d.over_folder_id = None;
+                    d.over_trash = Vec2::new(nx - TRASH_POS.x, nz - TRASH_POS.z).length() < 1.05;
+                }
+            }
+            self.drag_obj = Some(d);
+            return;
+        }
+
+        let hit = self.pick_item(pos_logical, None, false);
+        self.hovered_id = hit.and_then(|i| self.items.get(i).map(|it| it.id.clone()));
+        self.window.set_cursor(match hit.and_then(|i| self.items.get(i)) {
+            Some(it) if it.kind == FileKind::Dir => CursorIcon::Pointer,
+            Some(_) => CursorIcon::Grab,
+            None => CursorIcon::Default,
+        });
+    }
+
+    fn handle_pointer_up(&mut self) {
+        self.window.set_cursor(CursorIcon::Default);
+        if let Some(d) = self.drag_obj.take() {
+            if let Some(item) = self.items.get_mut(d.item_idx) {
+                item.ty = 0.0;
+                item.tilt_x = 0.0;
+                item.tilt_z = 0.0;
+            }
+            if d.moved {
+                let Some(src_item) = self.items.get(d.item_idx).cloned() else {
+                    return;
+                };
+                if d.over_trash {
+                    self.trash_item_by_id(&src_item.id);
+                    return;
+                }
+                if let Some(folder_id) = d.over_folder_id {
+                    if let Some(folder) = self.items.iter().find(|it| it.id == folder_id).cloned() {
+                        match self.fs.move_into_folder(&src_item.path, &folder.path) {
+                            Ok(_) => {
+                                self.reload_dir(false);
+                                self.show_toast(format!(
+                                    "已归档 {} → 书架「{}」",
+                                    src_item.name, folder.name
+                                ));
+                            }
+                            Err(e) => self.show_toast(e),
+                        }
+                        return;
+                    }
+                }
+                // Persist custom desk placement on the desk mat!
+                self.fs
+                    .layouts
+                    .set(&self.fs.current_dir, &src_item.name, src_item.tx, src_item.tz, src_item.rot);
+                self.fs.layouts.save();
+                return;
+            }
+
+            // Clean click / double-click on a desk file
+            if let Some(item) = self.items.get(d.item_idx).cloned() {
+                let now = Instant::now();
+                let is_dbl = self
+                    .last_click
+                    .as_ref()
+                    .map(|(lid, t)| lid == &item.id && now.duration_since(*t).as_millis() < 360)
+                    .unwrap_or(false);
+                if is_dbl {
+                    self.last_click = None;
+                    self.open_item_by_id(&item.id);
+                } else {
+                    self.selected_id = Some(item.id.clone());
+                    self.last_click = Some((item.id, now));
+                }
+            }
+        }
+    }
+
+    fn update_and_render(&mut self) {
+        let now = Instant::now();
+        let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.05);
+        self.last_frame = now;
+
+        if let Some((_, t)) = &self.toast {
+            if now.duration_since(*t).as_secs_f32() > 2.8 {
+                self.toast = None;
+            }
+        }
+
+        self.camera.update(dt);
+        let k = 1.0 - (-12.0 * dt).exp();
+        self.lamp_on += (self.target_lamp - self.lamp_on) * k;
+
+        let dragging_idx = self.drag_obj.as_ref().map(|d| d.item_idx);
+        let drag_over_folder = self
+            .drag_obj
+            .as_ref()
+            .and_then(|d| d.over_folder_id.as_deref())
+            .map(str::to_string);
+        let query_low = self.search_query.trim().to_lowercase();
+
+        for (i, item) in self.items.iter_mut().enumerate() {
+            let is_drag = dragging_idx == Some(i);
+            let is_hover = self.hovered_id.as_deref() == Some(item.id.as_str());
+            let is_sel = self.selected_id.as_deref() == Some(item.id.as_str());
+            let is_drop = drag_over_folder.as_deref() == Some(item.id.as_str());
+            let is_match = !query_low.is_empty() && item.name.to_lowercase().contains(&query_low);
+
+            if item.kind == FileKind::Dir {
+                // Wall-shelf folder slides smoothly FORWARD out of the shelf on hover/select/drop/search!
+                let pull_out: f32 = if is_drop || is_match {
+                    0.42
+                } else if is_sel {
+                    0.34
+                } else if is_hover {
+                    0.26
+                } else {
+                    0.0
+                };
+                let target_z = SHELF_Z + pull_out;
+                item.x += (item.tx - item.x) * (1.0 - (-14.0 * dt).exp());
+                item.z += (target_z - item.z) * (1.0 - (-14.0 * dt).exp());
+                item.y += (0.0 - item.y) * (1.0 - (-14.0 * dt).exp());
+            } else {
+                let hover_lift: f32 = if !is_drag && is_hover { 0.06 } else { 0.0 };
+                let sel_lift: f32 = if !is_drag && is_sel { 0.10 } else { 0.0 };
+                item.x += (item.tx - item.x) * (1.0 - (-16.0 * dt).exp());
+                item.z += (item.tz - item.z) * (1.0 - (-16.0 * dt).exp());
+                let target_y = item.ty + hover_lift.max(sel_lift);
+                item.y += (target_y - item.y) * (1.0 - (-14.0 * dt).exp());
+                if !is_drag {
+                    item.tilt_x *= 0.82;
+                    item.tilt_z *= 0.82;
+                }
+            }
+        }
+
+        let output = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(&self.device, &self.config);
+                return;
+            }
+            Err(_) => return,
+        };
+        let target_view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("desk3d-encoder"),
+            });
+
+        let aspect = self.config.width as f32 / self.config.height.max(1) as f32;
+        let drag_over_trash = self.drag_obj.as_ref().map(|d| d.over_trash).unwrap_or(false);
+
+        let info = RenderStateInfo {
+            material: self.material,
+            lamp_on: self.lamp_on,
+            time: now.duration_since(self.start_time).as_secs_f32(),
+            items: &self.items,
+            hovered_id: self.hovered_id.as_deref(),
+            selected_id: self.selected_id.as_deref(),
+            drag_over_folder_id: drag_over_folder.as_deref(),
+            drag_over_trash,
+            search_query: &self.search_query,
+        };
+        self.renderer
+            .render(&self.queue, &mut encoder, &target_view, &self.camera, aspect, &info);
+
+        let raw_input = self.egui_state.take_egui_input(&self.window);
+        let logical_size = self.logical_size();
+        let toast_str = self.toast.as_ref().map(|(s, _)| s.as_str());
+        let mut ui_actions = Vec::new();
+
+        let full_output = self.egui_ctx.run(raw_input, |ctx| {
+            ui_actions = draw_hud(
+                ctx,
+                logical_size,
+                &self.camera,
+                &self.fs.current_dir,
+                &self.items,
+                self.hovered_id.as_deref(),
+                self.selected_id.as_deref(),
+                drag_over_folder.as_deref(),
+                drag_over_trash,
+                self.material,
+                self.target_lamp > 0.5,
+                self.desktop_mode,
+                &mut self.search_query,
+                toast_str,
+            );
+        });
+
+        self.egui_state
+            .handle_platform_output(&self.window, full_output.platform_output);
+        let tris = self
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+
+        for (id, delta) in &full_output.textures_delta.set {
+            self.egui_renderer
+                .update_texture(&self.device, &self.queue, *id, delta);
+        }
+
+        let screen_desc = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.config.width, self.config.height],
+            pixels_per_point: full_output.pixels_per_point,
+        };
+        self.egui_renderer
+            .update_buffers(&self.device, &self.queue, &mut encoder, &tris, &screen_desc);
+
+        {
+            let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui-overlay-pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            self.egui_renderer
+                .render(&mut rpass.forget_lifetime(), &tris, &screen_desc);
+        }
+
+        for id in &full_output.textures_delta.free {
+            self.egui_renderer.free_texture(id);
+        }
+
+        self.queue.submit(std::iter::once(encoder.finish()));
+        output.present();
+
+        if !ui_actions.is_empty() {
+            self.handle_ui_actions(ui_actions);
+        }
+    }
+}
+
+struct AppRunner {
+    app: Option<GpuApp>,
+}
+
+impl ApplicationHandler for AppRunner {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.app.is_none() {
+            let attrs = Window::default_attributes()
+                .with_title("DESK // OS 3D — 靠墙书架 3D 书桌文件管理器")
+                .with_inner_size(LogicalSize::new(1360.0, 860.0));
+            let win = Arc::new(event_loop.create_window(attrs).expect("create window"));
+            self.app = Some(GpuApp::new(win));
+        }
+    }
+
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
+        let Some(app) = self.app.as_mut() else {
+            return;
+        };
+
+        let resp = app.egui_state.on_window_event(&app.window, &event);
+        if resp.consumed {
+            app.window.request_redraw();
+            return;
+        }
+
+        match event {
+            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::Resized(sz) => app.resize(sz),
+            WindowEvent::ScaleFactorChanged { .. } => app.resize(app.window.inner_size()),
+            WindowEvent::CursorMoved { position, .. } => {
+                let sf = app.window.scale_factor() as f32;
+                app.handle_pointer_move(Vec2::new(position.x as f32 / sf, position.y as f32 / sf));
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                if !app.egui_ctx.wants_pointer_input() {
+                    match state {
+                        ElementState::Pressed => app.handle_pointer_down(button),
+                        ElementState::Released => app.handle_pointer_up(),
+                    }
+                } else if state == ElementState::Released {
+                    app.handle_pointer_up();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                if !app.egui_ctx.wants_pointer_input() {
+                    let dy = match delta {
+                        MouseScrollDelta::LineDelta(_, y) => -y * 0.55,
+                        MouseScrollDelta::PixelDelta(p) => -(p.y as f32) * 0.012,
+                    };
+                    app.camera.zoom(dy);
+                }
+            }
+            WindowEvent::KeyboardInput { event: key_ev, .. } => {
+                if key_ev.state == ElementState::Pressed && !app.egui_ctx.wants_keyboard_input() {
+                    if let PhysicalKey::Code(code) = key_ev.physical_key {
+                        match code {
+                            KeyCode::Escape | KeyCode::Backspace => app.go_up(),
+                            KeyCode::F5 => {
+                                app.reload_dir(false);
+                                app.show_toast("已刷新当前目录");
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                app.update_and_render();
+            }
+            _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(app) = &self.app {
+            app.window.request_redraw();
+        }
+    }
+}
+
+fn main() {
+    let event_loop = EventLoop::new().expect("create event loop");
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let mut runner = AppRunner { app: None };
+    event_loop.run_app(&mut runner).expect("run event loop");
+}

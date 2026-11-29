@@ -1,0 +1,125 @@
+name: Build Windows & macOS
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Windows x64 (.exe)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cargo Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build Windows Release
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Package Windows Zip
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist/DESK-3D-Windows-x64 | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/desk3d-fm.exe dist/DESK-3D-Windows-x64/DESK-3D.exe
+          Copy-Item README.md dist/DESK-3D-Windows-x64/README.md
+          Compress-Archive -Path dist/DESK-3D-Windows-x64/* -DestinationPath dist/DESK-3D-Windows-x64.zip -Force
+
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DESK-3D-Windows-x64
+          path: dist/DESK-3D-Windows-x64.zip
+
+  build-macos:
+    name: macOS Universal (.app)
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (arm64 + x86_64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cargo Cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build macOS ARM64 & Intel
+        run: |
+          cargo build --release --target aarch64-apple-darwin
+          cargo build --release --target x86_64-apple-darwin
+
+      - name: Create Universal macOS .app Bundle
+        run: |
+          mkdir -p dist/DESK-3D.app/Contents/MacOS
+          lipo -create \
+            target/aarch64-apple-darwin/release/desk3d-fm \
+            target/x86_64-apple-darwin/release/desk3d-fm \
+            -output dist/DESK-3D.app/Contents/MacOS/desk3d-fm
+          chmod +x dist/DESK-3D.app/Contents/MacOS/desk3d-fm
+          cat > dist/DESK-3D.app/Contents/Info.plist << 'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key>
+            <string>DESK-3D</string>
+            <key>CFBundleDisplayName</key>
+            <string>DESK // 3D</string>
+            <key>CFBundleIdentifier</key>
+            <string>com.leeice1989.desk3d-fm</string>
+            <key>CFBundleVersion</key>
+            <string>0.2.0</string>
+            <key>CFBundleShortVersionString</key>
+            <string>0.2.0</string>
+            <key>CFBundleExecutable</key>
+            <string>desk3d-fm</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>NSHighResolutionCapable</key>
+            <true/>
+            <key>LSMinimumSystemVersion</key>
+            <string>12.0</string>
+          </dict>
+          </plist>
+          EOF
+          cd dist && zip -r -y DESK-3D-macOS-Universal.zip DESK-3D.app
+
+      - name: Upload macOS Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DESK-3D-macOS-Universal
+          path: dist/DESK-3D-macOS-Universal.zip
+
+  release:
+    name: Publish GitHub Release
+    needs: [ build-windows, build-macos ]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download All Artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            artifacts/DESK-3D-Windows-x64.zip
+            artifacts/DESK-3D-macOS-Universal.zip
+          generate_release_notes: true
