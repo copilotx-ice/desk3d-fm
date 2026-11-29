@@ -6,13 +6,15 @@ use glam::{Vec2 as GVec2, Vec3};
 
 use crate::camera::{CameraPreset, StudioCamera, MAT_TOP_Y};
 use crate::fs_engine::{DeskItem, FileKind, BINDER_D, BINDER_H};
-use crate::renderer::{DeskMaterial, TRASH_POS};
+use crate::renderer::{DeskMaterial, LAMP_WRIST_POS, POLAROID_POS, TRASH_POS, WALL_SWITCH_POS};
 
 pub enum UiAction {
     Navigate(PathBuf),
     GoUp,
     SetMaterial(DeskMaterial),
     ToggleLamp,
+    ToggleRoomLight,
+    PickPolaroidPhoto,
     ToggleDesktopMode,
     CycleScreen,
     SetCameraPreset(CameraPreset),
@@ -87,6 +89,10 @@ pub fn draw_hud(
     drag_over_trash: bool,
     material: DeskMaterial,
     lamp_on: bool,
+    room_light_on: bool,
+    lamp_hover: bool,
+    switch_hover: bool,
+    polaroid_hover: bool,
     desktop_mode: bool,
     menu_open: &mut bool,
     search_query: &mut String,
@@ -241,7 +247,25 @@ pub fn draw_hud(
         );
     }
 
-    // 3D Trash Can label (Clock now uses real 3D physical moving hands!)
+    // Subtle interactive tooltips when hovering the 3D Wall Switch, Pixar Lamp Shade, or Polaroid Frame!
+    if switch_hover {
+        if let Some((sp, _)) = camera.project_to_screen(WALL_SWITCH_POS + Vec3::new(0.0, 0.56, 0.08), logical_size) {
+            let txt = if room_light_on { "点击关闭全局光（保留台灯与灯带）" } else { "点击开启房间全局光" };
+            draw_mini_tip(&painter, sp, txt);
+        }
+    }
+    if lamp_hover {
+        if let Some((lp, _)) = camera.project_to_screen(LAMP_WRIST_POS + Vec3::new(0.2, 0.45, 0.2), logical_size) {
+            draw_mini_tip(&painter, lp, "拖动灯罩调节自然光方向 · 点底座红钮开关");
+        }
+    }
+    if polaroid_hover {
+        if let Some((pp, _)) = camera.project_to_screen(POLAROID_POS + Vec3::new(0.0, 1.32, 0.0), logical_size) {
+            draw_mini_tip(&painter, pp, "点击更换你的拍立得照片");
+        }
+    }
+
+    // 3D Trash Can label (Clock now uses real 3D physical glowing 7-segment LED digits!)
     if let Some((tr_pos, _)) = camera.project_to_screen(Vec3::new(TRASH_POS.x, 1.04, TRASH_POS.z), logical_size) {
         let (txt, col) = if drag_over_trash {
             ("松手移入废纸篓", Color32::from_rgb(255, 130, 140))
@@ -384,9 +408,19 @@ pub fn draw_hud(
                         });
 
                         ui.horizontal(|ui| {
-                            let lamp_txt = if lamp_on { "💡 台灯: 暖光" } else { "☀ 台灯: 日光" };
+                            let lamp_txt = if lamp_on { "💡 台灯: 开" } else { "💡 台灯: 关" };
                             if ui.selectable_label(lamp_on, lamp_txt).clicked() {
                                 actions.push(UiAction::ToggleLamp);
+                            }
+                            let room_txt = if room_light_on { "☀ 全局光: 开" } else { "☾ 全局光: 关" };
+                            if ui.selectable_label(room_light_on, room_txt).clicked() {
+                                actions.push(UiAction::ToggleRoomLight);
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            if ui.button("📷 换拍立得照片").clicked() {
+                                actions.push(UiAction::PickPolaroidPhoto);
                             }
                             if ui.button("✦ 整理书桌").clicked() {
                                 actions.push(UiAction::TidyDesk);
@@ -486,6 +520,26 @@ pub fn draw_hud(
     }
 
     actions
+}
+
+fn draw_mini_tip(painter: &egui::Painter, pos: GVec2, txt: &str) {
+    let galley = painter.layout_no_wrap(txt.to_string(), FontId::proportional(11.5), Color32::WHITE);
+    let rect = Rect::from_center_size(
+        Pos2::new(pos.x, pos.y - 10.0),
+        Vec2::new(galley.size().x + 14.0, galley.size().y + 7.0),
+    );
+    painter.rect(
+        rect,
+        CornerRadius::same(7),
+        Color32::from_rgba_unmultiplied(16, 15, 14, 232),
+        Stroke::new(1.0_f32, Color32::from_rgb(245, 196, 104)),
+        egui::StrokeKind::Outside,
+    );
+    painter.galley(
+        Pos2::new(rect.left() + 7.0, rect.top() + 3.5),
+        galley,
+        Color32::WHITE,
+    );
 }
 
 fn glass_frame() -> egui::Frame {

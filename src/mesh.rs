@@ -206,17 +206,19 @@ pub fn make_spring_coil(turns: u32, tube_segs: u32) -> MeshData {
     MeshData { vertices: v, indices: idx }
 }
 
-/// Sculpted Braun / Leica-style round recessed analog desk clock housing (facing +Y before rotation to +Z).
-pub fn make_clock_case(segs: u32) -> MeshData {
-    // Deep machined aluminum cylinder with chamfered back, crisp front bezel lip, and recessed dial well!
+/// Sculpted open-top tapered wire-mesh metal desktop wastebasket (IKEA/MUJI perforated steel cup style).
+/// Double-sided hollow wall so shader diamond cutouts let you see straight through to the inner back mesh!
+pub fn make_mesh_bin(segs: u32) -> MeshData {
+    // Profile (y, radius): outer wall bottom -> top rolled rim -> inner wall down to solid bottom floor
     let rings = [
-        (-0.50, 0.44),
-        (-0.44, 0.49),
-        (0.36, 0.50),
-        (0.48, 0.485), // front bezel outer rim
-        (0.50, 0.465), // front bezel top edge
-        (0.47, 0.435), // inner bezel bevel down into dial
-        (0.30, 0.432), // inner dial wall
+        (-0.50, 0.36),  // outer bottom corner
+        (-0.46, 0.385), // lower body
+        (0.45, 0.485),  // tapered wider top body
+        (0.495, 0.50),  // rolled top rim outer
+        (0.50, 0.478),  // rolled top rim crest
+        (0.475, 0.460), // rolled top rim inner
+        (-0.44, 0.365), // inner tapered wall back down to floor
+        (-0.46, 0.01),  // inner solid bottom plate
     ];
     make_lathe(&rings, segs, false, true)
 }

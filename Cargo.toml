@@ -20,6 +20,7 @@ open = "5"
 trash = "5"
 chrono = "0.4"
 raw-window-handle = "0.6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"

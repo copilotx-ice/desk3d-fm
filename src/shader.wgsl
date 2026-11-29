@@ -1,16 +1,20 @@
-// DESK // OS 3D — Linear HDR Cook-Torrance GGX PBR + Studio IBL + 16-Tap Poisson Soft Shadows + fBm Organic Materials
+// DESK // OS 3D — Linear HDR Cook-Torrance GGX PBR + Studio IBL + Steerable Pixar Lamp + Room Light Switch
+// + Self-Healing Cutting Mat + See-Through Wire-Mesh Bin + Real Polaroid Photo Texture
 
 struct SceneUniforms {
     view_proj: mat4x4<f32>,
     light_view_proj: mat4x4<f32>,
     cam_pos: vec4<f32>,     // xyz = eye, w = lamp_on (0..1)
-    lamp_pos: vec4<f32>,    // xyz = lamp head pos, w = time
+    lamp_pos: vec4<f32>,    // xyz = bulb pos, w = room_light_on (0..1)
+    lamp_dir: vec4<f32>,    // xyz = normalized spotlight aim direction, w = time
     bg_color: vec4<f32>,    // rgb = studio ambient backdrop, w = unused
 };
 
 @group(0) @binding(0) var<uniform> scene: SceneUniforms;
 @group(0) @binding(1) var shadow_map: texture_depth_2d;
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
+@group(0) @binding(3) var polaroid_tex: texture_2d<f32>;
+@group(0) @binding(4) var polaroid_samp: sampler;
 
 struct VertexIn {
     @location(0) pos: vec3<f32>,
@@ -25,7 +29,7 @@ struct InstanceIn {
     @location(6) color: vec4<f32>,      // rgb + metallic
     @location(7) color2: vec4<f32>,     // rgb2 + roughness
     @location(8) emissive: vec4<f32>,   // rgb + clearcoat
-    @location(9) extra: vec4<f32>,      // x = mat_type (0..7), y = seed
+    @location(9) extra: vec4<f32>,      // x = mat_type (0..9), y = seed
 };
 
 @vertex
@@ -75,9 +79,6 @@ fn vs_main(v: VertexIn, inst: InstanceIn) -> VsOut {
 
 const PI: f32 = 3.14159265;
 
-// =========================================================================
-// ORGANIC 2D VALUE NOISE & fBm (Kills repetitive sine-wave CG look!)
-// =========================================================================
 fn hash21(p: vec2<f32>) -> f32 {
     var p3 = fract(vec3<f32>(p.x, p.y, p.x) * 0.1031);
     p3 += dot(p3, p3.yzx + 33.33);
@@ -107,43 +108,38 @@ fn fbm(p_in: vec2<f32>) -> f32 {
     return val;
 }
 
-// =========================================================================
-// ANALYTICAL STUDIO ROOM HDR ENVIRONMENT MAP (Real Reflections on Metal/Lacquer/Glass!)
-// =========================================================================
-fn sample_studio_ibl(dir: vec3<f32>, roughness: f32, lamp_on: f32) -> vec3<f32> {
+// Analytical Studio Room HDR Environment Reflection (scales down smoothly when Wall Switch turns off global room light!)
+fn sample_studio_ibl(dir: vec3<f32>, roughness: f32, room_on: f32, lamp_on: f32) -> vec3<f32> {
     let d = normalize(dir);
     let blur = roughness * roughness;
+    let room_scale = mix(0.06, 1.0, room_on);
 
-    // 1) Base architectural room gradient (warm timber bounce below, soft dark studio walls, soft ceiling)
     let up = clamp(d.y * 0.5 + 0.5, 0.0, 1.0);
-    let floor_bounce = mix(vec3<f32>(0.08, 0.055, 0.038), vec3<f32>(0.12, 0.09, 0.07), 1.0 - lamp_on);
-    let wall_mid = mix(vec3<f32>(0.07, 0.08, 0.10), vec3<f32>(0.14, 0.15, 0.18), 1.0 - lamp_on);
-    let ceil_col = mix(vec3<f32>(0.18, 0.17, 0.19), vec3<f32>(0.42, 0.48, 0.58), 1.0 - lamp_on);
+    let floor_bounce = vec3<f32>(0.10, 0.075, 0.055) * room_scale;
+    let wall_mid = vec3<f32>(0.12, 0.13, 0.16) * room_scale;
+    let ceil_col = vec3<f32>(0.36, 0.40, 0.48) * room_scale;
     var env = mix(floor_bounce, wall_mid, smoothstep(0.25, 0.55, up));
     env = mix(env, ceil_col, smoothstep(0.55, 0.95, up));
 
-    // 2) Crisp Studio North Window Softbox Reflection (upper-right-front)
+    // North Window Softbox (controlled by Global Room Light switch)
     let win_dir = normalize(vec3<f32>(0.55, 0.62, 0.56));
     let win_dot = max(dot(d, win_dir), 0.0);
     let win_sharp = smoothstep(mix(0.86, 0.35, blur), 0.985, win_dot);
-    env += vec3<f32>(0.85, 0.93, 1.08) * win_sharp * mix(2.2, 0.72, lamp_on) * mix(1.0, 0.32, blur);
+    env += vec3<f32>(0.90, 0.95, 1.05) * win_sharp * 1.65 * room_on * mix(1.0, 0.32, blur);
 
-    // 3) Warm Architect Lamp Reflection Hot-Spot (upper-left)
-    let lamp_dir = normalize(vec3<f32>(-0.58, 0.56, 0.25));
-    let lamp_dot = max(dot(d, lamp_dir), 0.0);
+    // Pixar Lamp Reflection Hot-Spot (INDEPENDENT of room global light switch!)
+    let lamp_ref_dir = normalize(vec3<f32>(-0.56, 0.54, 0.28));
+    let lamp_dot = max(dot(d, lamp_ref_dir), 0.0);
     let lamp_sharp = smoothstep(mix(0.88, 0.38, blur), 0.99, lamp_dot);
-    env += vec3<f32>(1.15, 0.86, 0.54) * lamp_sharp * (1.8 * lamp_on + 0.15) * mix(1.0, 0.35, blur);
+    env += vec3<f32>(1.05, 0.97, 0.88) * lamp_sharp * 1.45 * lamp_on * mix(1.0, 0.35, blur);
 
-    // 4) Overhead Studio Strip Softbox (creates gorgeous horizontal reflections across curved book spines!)
-    let strip = exp(-pow((d.y - 0.78) * mix(5.5, 1.8, blur), 2.0)) * smoothstep(-0.2, 0.8, d.z);
-    env += mix(vec3<f32>(0.95, 0.84, 0.68), vec3<f32>(0.82, 0.88, 1.0), 1.0 - lamp_on) * strip * 0.65;
+    // Subtle warm under-shelf LED ambient bounce (ALWAYS independent of room global light switch!)
+    let strip = exp(-pow((d.y - 0.55) * mix(4.2, 1.8, blur), 2.0)) * smoothstep(-0.3, 0.7, d.z);
+    env += vec3<f32>(0.95, 0.80, 0.56) * strip * (0.22 + 0.32 * room_on);
 
     return env;
 }
 
-// =========================================================================
-// COOK-TORRANCE GGX PBR + CLEARCOAT
-// =========================================================================
 fn distribution_ggx(n_dot_h: f32, rough: f32) -> f32 {
     let a = rough * rough;
     let a2 = a * a;
@@ -202,9 +198,6 @@ fn eval_pbr_light(
     return out;
 }
 
-// =========================================================================
-// 16-TAP ROTATED POISSON DISK PCF SOFT SHADOWS (Silky Real-World Penumbra!)
-// =========================================================================
 const POISSON16: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
     vec2<f32>(-0.9420162, -0.3990621), vec2<f32>( 0.9455860, -0.7689072),
     vec2<f32>(-0.0941841, -0.9293887), vec2<f32>( 0.3449593,  0.2938776),
@@ -225,7 +218,6 @@ fn sample_shadow_poisson(world_pos: vec3<f32>, N: vec3<f32>, L: vec3<f32>, frag_
         return 1.0;
     }
 
-    // Per-pixel Interleaved Gradient Noise rotation eliminates repeating shadow stipple
     let ign = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
     let ang = ign * 6.2831853;
     let ca = cos(ang);
@@ -244,26 +236,19 @@ fn sample_shadow_poisson(world_pos: vec3<f32>, N: vec3<f32>, L: vec3<f32>, frag_
     return sum / 16.0;
 }
 
-// =========================================================================
-// ANALYTICAL ARCHITECTURAL CREVICE AO (Eliminates "Floating CG" feel!)
-// =========================================================================
 fn compute_crevice_ao(wp: vec3<f32>, N: vec3<f32>) -> f32 {
     var ao = 1.0;
-    // 1) Desk-to-wall corner crevice darkening
     let wall_d = max(wp.z - (-3.28), 0.0);
     let desk_d = abs(wp.y);
     ao *= 1.0 - 0.42 * exp(-wall_d * 2.8) * exp(-desk_d * 2.4);
 
-    // 2) Under-shelf shadow trough & shelf-to-wall seam darkening
     if (abs(wp.x) < 4.95 && wp.z < -2.05) {
         for (var s = 0; s < 3; s++) {
             let sy = 1.45 + f32(s) * 1.50;
-            // Crevice directly above shelf where binders meet the wood plank
             let above = max(wp.y - sy, 0.0);
             if (wp.y >= sy - 0.02 && wp.y < sy + 0.28) {
                 ao *= mix(0.68, 1.0, smoothstep(0.0, 0.24, above));
             }
-            // Crevice directly below shelf against the wall
             let below = max((sy - 0.12) - wp.y, 0.0);
             if (wp.y <= sy - 0.11 && wp.y > sy - 0.55) {
                 ao *= mix(0.60, 1.0, smoothstep(0.0, 0.42, below));
@@ -271,7 +256,6 @@ fn compute_crevice_ao(wp: vec3<f32>, N: vec3<f32>) -> f32 {
         }
     }
 
-    // 3) Subtle vertical contact grounding near desk mat surface
     if (wp.y > 0.02 && wp.y < 0.22 && wp.z > -2.4 && N.y < 0.85) {
         ao *= mix(0.72, 1.0, smoothstep(0.02, 0.20, wp.y));
     }
@@ -284,6 +268,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var N = normalize(in.world_norm);
     let V = normalize(scene.cam_pos.xyz - in.world_pos);
     let lamp_on = scene.cam_pos.w;
+    let room_on = scene.lamp_pos.w;
 
     var albedo = in.color_met.rgb;
     var metallic = in.color_met.a;
@@ -292,8 +277,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mat_type = i32(round(in.extra.x));
     let seed = in.extra.y;
 
-    // 1 = True fBm Organic Timber Grain (Walnut / Oak / Obsidian) + pore normal perturbation
-    if (mat_type == 1) {
+    // Sample Polaroid texture unconditionally (uniform control flow required by WGSL textureSample)
+    let pol_uv = vec2<f32>(in.local_pos.x + 0.5, 0.5 - in.local_pos.y);
+    let pol_sample = textureSample(polaroid_tex, polaroid_samp, clamp(pol_uv, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+
+    // 8 = REAL SEE-THROUGH WIRE-MESH METAL WASTEBASKET (discard diamond holes!)
+    if (mat_type == 8) {
+        // Keep top rolled rim (y > 0.435) and bottom base (y < -0.42) solid steel; perforate the body wall!
+        if (in.local_pos.y > -0.42 && in.local_pos.y < 0.435) {
+            let theta = atan2(in.local_pos.z, in.local_pos.x);
+            let u = theta * 7.64; // ~48 crisp diamond mesh cells around the basket circumference
+            let v = in.local_pos.y * 22.0;
+            let d1 = abs(fract(u + v) - 0.5);
+            let d2 = abs(fract(u - v) - 0.5);
+            // Also keep 4 slender vertical stiffening ribs intact
+            let rib = abs(fract(theta * (2.0 / PI)) - 0.5);
+            if (min(d1, d2) > 0.145 && rib > 0.03) {
+                discard;
+            }
+        }
+    }
+    // 1 = True fBm Organic Timber Grain
+    else if (mat_type == 1) {
         let uv = vec2<f32>(in.world_pos.x * 0.55 + seed * 3.1, (in.world_pos.z + in.world_pos.y * 0.4) * 2.2);
         let warp = fbm(uv * vec2<f32>(1.1, 0.6)) * 2.4;
         let ring = fract((uv.y * 2.4 + warp) * 0.9);
@@ -305,9 +310,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let bump = (fibers - 0.5) * 0.055;
         N = normalize(N + vec3<f32>(bump * 0.4, 0.0, bump));
     }
-    // 2 = Professional Self-Healing Architect Cutting Mat (美工切割垫板 — OLFA / Tamiya style!)
+    // 2 = Professional Self-Healing Architect Cutting Mat (OLFA / Tamiya style)
     else if (mat_type == 2) {
-        // Subtle self-healing matte PVC rubber micro-grain + faint surface knife-score texture
         let rubber = fbm(in.world_pos.xz * 34.0);
         let micro_cut = vnoise(vec2<f32>(in.world_pos.x * 55.0 + in.world_pos.z * 12.0, in.world_pos.z * 4.0));
         albedo *= (0.93 + rubber * 0.12 - micro_cut * 0.03);
@@ -315,15 +319,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         N = normalize(N + vec3<f32>((rubber - 0.5) * 0.035, 0.0, (0.5 - rubber) * 0.035));
 
         if (N.y > 0.65) {
-            // Convert local coordinates (-0.5..0.5) into authentic metric cutting-mat cm grid (84cm x 40cm)
             let p = vec2<f32>(in.local_pos.x * 84.0, in.local_pos.z * 40.0);
             let fw = max(fwidth(p), vec2<f32>(0.02));
             let in_grid = abs(p.x) <= 38.0 && abs(p.y) <= 17.5;
-            let ink_col = in.color2_rough.rgb; // Crisp printed pale mint / off-white drafting ink
-
+            let ink_col = in.color2_rough.rgb;
             var ink = 0.0;
 
-            // A) Outer double calibration frame border
             let dx_frame = abs(abs(p.x) - 38.0);
             let dy_frame = abs(abs(p.y) - 17.5);
             let border_x = (1.0 - smoothstep(0.08, 0.08 + fw.x * 1.4, dx_frame)) * step(abs(p.y), 17.65);
@@ -331,29 +332,25 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             ink = max(ink, max(border_x, border_y) * 0.85);
 
             if (in_grid) {
-                // B) 1cm minor grid lines
                 let g1 = abs(fract(p + 0.5) - 0.5);
                 let line1_x = 1.0 - smoothstep(0.028, 0.028 + fw.x * 1.2, g1.x);
                 let line1_y = 1.0 - smoothstep(0.028, 0.028 + fw.y * 1.2, g1.y);
                 ink = max(ink, max(line1_x, line1_y) * 0.24);
 
-                // C) 5cm bold major grid lines
                 let g5 = abs(fract(p / 5.0 + 0.5) - 0.5) * 5.0;
                 let line5_x = 1.0 - smoothstep(0.055, 0.055 + fw.x * 1.3, g5.x);
                 let line5_y = 1.0 - smoothstep(0.055, 0.055 + fw.y * 1.3, g5.y);
                 ink = max(ink, max(line5_x, line5_y) * 0.56);
 
-                // D) Center horizontal & vertical datum axis lines
                 let axis_x = 1.0 - smoothstep(0.06, 0.06 + fw.y * 1.2, abs(p.y));
                 let axis_y = 1.0 - smoothstep(0.06, 0.06 + fw.x * 1.2, abs(p.x));
                 ink = max(ink, max(axis_x, axis_y) * 0.42);
 
-                // E) Classic 30°, 45°, 60° diagonal protractor cutting guide rays from bottom-center
                 let origin = vec2<f32>(0.0, 17.5);
                 let rel = p - origin;
                 let r_dist = length(rel);
                 if (r_dist > 1.2 && r_dist < 30.0) {
-                    let ang = abs(atan2(rel.x, -rel.y)); // 0 = straight up, pi/4 = 45 deg
+                    let ang = abs(atan2(rel.x, -rel.y));
                     let d30 = abs(ang - 0.5235988) * r_dist;
                     let d45 = abs(ang - 0.7853982) * r_dist;
                     let d60 = abs(ang - 1.0471976) * r_dist;
@@ -363,7 +360,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     ink = max(ink, ray_line * 0.46);
                 }
 
-                // F) Subtle protractor arc + center registration target circle
                 let arc_d = abs(r_dist - 12.0);
                 let arc_line = 1.0 - smoothstep(0.045, 0.045 + length(fw) * 1.1, arc_d);
                 ink = max(ink, arc_line * 0.34);
@@ -372,7 +368,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let ring_line = 1.0 - smoothstep(0.04, 0.04 + length(fw) * 1.1, center_ring);
                 ink = max(ink, ring_line * 0.32);
 
-                // G) Precision millimeter ruler tick marks along top & bottom edges (every 0.25cm)
                 if (abs(p.y) > 16.45) {
                     let tick_u = abs(fract(p.x * 4.0 + 0.5) - 0.5) * 0.25;
                     let is_half = step(abs(fract(p.x * 2.0 + 0.5) - 0.5), 0.12);
@@ -382,7 +377,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                         ink = max(ink, t_line * 0.65);
                     }
                 }
-                // Ruler ticks along left & right edges
                 if (abs(p.x) > 36.95) {
                     let tick_v = abs(fract(p.y * 4.0 + 0.5) - 0.5) * 0.25;
                     let is_half = step(abs(fract(p.y * 2.0 + 0.5) - 0.5), 0.12);
@@ -393,11 +387,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     }
                 }
             }
-
             albedo = mix(albedo, ink_col, clamp(ink, 0.0, 0.90));
         }
     }
-    // 3 = Archival Printed Document Page (with warm paper tooth)
+    // 3 = Archival Printed Document Page
     else if (mat_type == 3 && N.y > 0.5) {
         let tooth = vnoise(in.world_pos.xz * 85.0) * 0.03;
         albedo -= vec3<f32>(tooth);
@@ -413,7 +406,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             albedo = mix(albedo, vec3<f32>(0.12, 0.14, 0.18), ink);
         }
     }
-    // 4 = Luminous Framed Photo / Video Canvas
+    // 4 = Procedural Framed Photo/Video Media Preview
     else if (mat_type == 4 && abs(N.z) > 0.45) {
         let u = in.local_pos.x + 0.5;
         let v = in.local_pos.y + 0.5;
@@ -431,12 +424,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         albedo *= (0.90 + brush * 0.18);
         roughness = clamp(roughness + (brush - 0.5) * 0.12, 0.12, 0.65);
     }
-    // 6 = Fine Bookbinding Linen / Pebbled Leather for Curved Book Spines!
+    // 6 = Bookbinding Linen / Pebbled Leather for Curved Book Spines
     else if (mat_type == 6) {
         let weave = fbm(in.world_pos.xy * 36.0 + vec2<f32>(seed, seed * 0.7));
         albedo *= (0.88 + weave * 0.22);
         roughness = clamp(roughness + (weave - 0.5) * 0.16, 0.35, 0.85);
-        // Subtle pressed-leather vertical hinge grooves near spine edges
         if (N.z > 0.55 && abs(in.local_pos.x) > 0.38 && abs(in.local_pos.x) < 0.44) {
             albedo *= 0.76;
         }
@@ -446,67 +438,72 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     else if (mat_type == 7) {
         let plaster = fbm(in.world_pos.xy * 2.2) * 0.65 + fbm(in.world_pos.xy * 11.0) * 0.35;
         albedo *= (0.88 + plaster * 0.22);
-        // Subtle horizontal studio wall falloff from center spotlight
         let vig = exp(-pow(in.world_pos.x * 0.11, 2.0) - pow((in.world_pos.y - 2.6) * 0.16, 2.0));
         albedo *= (0.62 + 0.45 * vig);
+    }
+    // 9 = USER-SELECTED REAL POLAROID PHOTO TEXTURE!
+    else if (mat_type == 9) {
+        albedo = pol_sample;
     }
 
     let ao = compute_crevice_ao(in.world_pos, N);
 
-    // --- LIGHT 1: Warm Architect Desk Lamp Spotlight + 16-Tap Poisson Soft Shadow ---
+    // --- LIGHT 1: STEERABLE PIXAR LUXO JR. NATURAL-LIGHT SPOTLIGHT (Independent of Wall Switch!) ---
     let to_lamp = scene.lamp_pos.xyz - in.world_pos;
     let lamp_dist = length(to_lamp);
     let L_lamp = to_lamp / max(lamp_dist, 0.001);
-    let lamp_aim = normalize(vec3<f32>(0.56, -0.68, 0.44));
+    let lamp_aim = normalize(scene.lamp_dir.xyz);
     let spot_cos = dot(-L_lamp, lamp_aim);
-    let spot_cone = smoothstep(0.15, 0.78, spot_cos);
-    let lamp_atten = 1.0 / (1.0 + 0.025 * lamp_dist * lamp_dist);
+    let spot_cone = smoothstep(0.42, 0.86, spot_cos);
+    let lamp_atten = 1.0 / (1.0 + 0.032 * lamp_dist * lamp_dist);
     let shadow = sample_shadow_poisson(in.world_pos, N, L_lamp, in.clip_pos.xy);
-    let lamp_rad = vec3<f32>(1.05, 0.82, 0.54) * (5.2 * lamp_on + 0.35) * spot_cone * lamp_atten * mix(0.18, 1.0, shadow);
+    // Clean high-CRI natural studio daylight-warm bulb (~4800K natural light!)
+    let natural_bulb = vec3<f32>(1.0, 0.95, 0.88);
+    let lamp_rad = natural_bulb * (7.2 * lamp_on) * spot_cone * lamp_atten * mix(0.12, 1.0, shadow);
 
-    // --- LIGHT 2: Studio Softbox Key Light (casts balanced soft shadow across shelves & desk) ---
-    let L_studio = normalize(vec3<f32>(0.28, 0.74, 0.60));
-    let studio_rad = mix(vec3<f32>(0.92, 0.96, 1.05) * 2.05, vec3<f32>(0.98, 0.88, 0.76) * 1.05, lamp_on) * mix(0.45, 1.0, shadow);
+    // --- LIGHT 2: GLOBAL ROOM OVERHEAD LIGHT (Controlled by the 3D Wall Switch on the right wall!) ---
+    let L_studio = normalize(vec3<f32>(0.26, 0.76, 0.59));
+    let studio_rad = vec3<f32>(0.96, 0.98, 1.02) * (1.85 * room_on) * mix(0.45, 1.0, shadow);
 
-    // --- LIGHT 3: Warm Architectural Under-Shelf Linear LED Wash ---
+    // --- LIGHT 3: 3 UNDER-SHELF LINEAR WARM LED STRIPS (ALWAYS INDEPENDENT of Wall Switch!) ---
     var shelf_glow = vec3<f32>(0.0);
-    if (in.world_pos.z < -0.9 && abs(in.world_pos.x) < 5.2) {
-        let s1 = exp(-pow((in.world_pos.y - 1.32) * 1.5, 2.0));
-        let s2 = exp(-pow((in.world_pos.y - 2.82) * 1.5, 2.0));
-        let s3 = exp(-pow((in.world_pos.y - 4.32) * 1.5, 2.0));
-        let z_fade = exp(-pow((in.world_pos.z + 2.65) * 0.95, 2.0));
-        let led_amt = (s1 + s2 + s3) * z_fade * (0.28 + 0.72 * lamp_on);
-        shelf_glow = albedo * vec3<f32>(1.05, 0.80, 0.50) * led_amt;
+    if (in.world_pos.z < -0.6 && abs(in.world_pos.x) < 5.3) {
+        let s1 = exp(-pow((in.world_pos.y - 1.32) * 1.45, 2.0));
+        let s2 = exp(-pow((in.world_pos.y - 2.82) * 1.45, 2.0));
+        let s3 = exp(-pow((in.world_pos.y - 4.32) * 1.45, 2.0));
+        let z_fade = exp(-pow((in.world_pos.z + 2.65) * 0.90, 2.0));
+        // Stays brightly radiant even when the global room light switch is turned OFF!
+        let led_amt = (s1 + s2 + s3) * z_fade * 1.05;
+        shelf_glow = albedo * vec3<f32>(1.04, 0.84, 0.58) * led_amt;
     }
 
     var color = eval_pbr_light(N, V, L_lamp,   lamp_rad,   albedo, metallic, roughness, clearcoat)
               + eval_pbr_light(N, V, L_studio, studio_rad, albedo, metallic, roughness, clearcoat)
               + shelf_glow;
 
-    // --- REAL ANALYTICAL STUDIO HDR IBL (Diffuse Irradiance + Specular Reflection!) ---
+    // --- REAL STUDIO HDR IBL (Smoothly dims when Wall Switch turns off Room Light!) ---
     let R = reflect(-V, N);
     let n_dot_v = max(dot(N, V), 0.001);
     let f0 = mix(vec3<f32>(0.04), albedo, metallic);
     let F_ibl = f0 + (max(vec3<f32>(1.0 - roughness), f0) - f0) * pow(1.0 - n_dot_v, 5.0);
 
-    let irr = sample_studio_ibl(N, 0.92, lamp_on);
-    let spec_env = sample_studio_ibl(R, roughness, lamp_on);
+    let irr = sample_studio_ibl(N, 0.92, room_on, lamp_on);
+    let spec_env = sample_studio_ibl(R, roughness, room_on, lamp_on);
     let kd_ibl = (vec3<f32>(1.0) - F_ibl) * (1.0 - metallic);
     color += (kd_ibl * albedo * irr * 0.62 + F_ibl * spec_env * 0.85) * ao;
 
-    // Clearcoat crisp reflection of the studio window & warm lamp!
     if (clearcoat > 0.01) {
         let cc_f = 0.04 + 0.96 * pow(1.0 - n_dot_v, 5.0);
-        color += sample_studio_ibl(R, 0.08, lamp_on) * cc_f * clearcoat * 0.55 * ao;
+        color += sample_studio_ibl(R, 0.08, room_on, lamp_on) * cc_f * clearcoat * 0.55 * ao;
     }
 
-    // HDR Self-Emissive (values > 1.0 feed directly into our real HDR Gaussian Bloom pass!)
+    // Self-emissive HDR lights (Shelf LEDs, Pixar Bulb, Big-Digit Clock LEDs, Switch Pilot Dot)
     color += in.emissive_coat.rgb;
 
-    // Subtle Studio Depth Haze (Keep LINEAR HDR — Post Pass applies ACES Tone Mapping!)
     let dist = length(scene.cam_pos.xyz - in.world_pos);
-    let fog = 1.0 - exp(-pow(dist * 0.013, 2.0));
-    color = mix(color, scene.bg_color.rgb, clamp(fog, 0.0, 0.7));
+    let fog = 1.0 - exp(-pow(dist * 0.012, 2.0));
+    let dark_bg = scene.bg_color.rgb * mix(0.18, 1.0, room_on);
+    color = mix(color, dark_bg, clamp(fog, 0.0, 0.7));
 
     return vec4<f32>(max(color, vec3<f32>(0.0)), 1.0);
 }

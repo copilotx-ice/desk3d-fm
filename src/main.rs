@@ -12,7 +12,7 @@ use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
 
-use glam::Vec2;
+use glam::{Vec2, Vec3};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
@@ -22,8 +22,110 @@ use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::camera::{ray_aabb, StudioCamera, MAT_TOP_Y};
 use crate::fs_engine::{tidy_items, DeskItem, FileKind, FsEngine, SHELF_Z};
-use crate::renderer::{DeskMaterial, DeskRenderer, RenderStateInfo, TRASH_POS};
+use crate::renderer::{
+    DeskMaterial, DeskRenderer, RenderStateInfo, LAMP_BASE_POS, LAMP_WRIST_POS, POLAROID_POS,
+    TRASH_POS, WALL_SWITCH_POS,
+};
 use crate::ui::{configure_style, draw_hud, install_cjk_fonts, UiAction};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InteractiveProp {
+    WallSwitch,
+    LampShade,
+    LampBaseSwitch,
+    Polaroid,
+}
+
+fn polaroid_config_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("desk3d-fm").join("polaroid.txt"))
+}
+
+fn load_saved_polaroid_path() -> Option<PathBuf> {
+    let cfg = polaroid_config_path()?;
+    let raw = std::fs::read_to_string(cfg).ok()?;
+    let p = PathBuf::from(raw.trim());
+    if p.is_file() {
+        Some(p)
+    } else {
+        None
+    }
+}
+
+fn save_polaroid_path(path: &std::path::Path) {
+    if let Some(cfg) = polaroid_config_path() {
+        if let Some(parent) = cfg.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(cfg, path.to_string_lossy().as_bytes());
+    }
+}
+
+fn pick_photo_native() -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("osascript")
+            .args([
+                "-e",
+                r#"POSIX path of (choose file with prompt "选择一张拍立得照片 (PNG/JPG/WEBP)" of type {"public.image"})"#,
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let script = r#"
+Add-Type -AssemblyName System.Windows.Forms
+$dlg = New-Object System.Windows.Forms.OpenFileDialog
+$dlg.Title = '选择一张拍立得照片'
+$dlg.Filter = 'Images (*.png;*.jpg;*.jpeg;*.webp)|*.png;*.jpg;*.jpeg;*.webp|All Files (*.*)|*.*'
+if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
+    [Console]::Out.Write($dlg.FileName)
+}
+"#;
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-STA", "-Command", script])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
+    {
+        let out = std::process::Command::new("zenity")
+            .args([
+                "--file-selection",
+                "--title=选择一张拍立得照片",
+                "--file-filter=Images | *.png *.jpg *.jpeg *.webp",
+            ])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(s))
+        }
+    }
+}
 
 struct DragState {
     item_idx: usize,
@@ -52,10 +154,21 @@ struct GpuApp {
     fs: FsEngine,
     items: Vec<DeskItem>,
     pending_scan: Option<Receiver<Result<Vec<DeskItem>, String>>>,
+    pending_photo: Option<Receiver<Option<PathBuf>>>,
     camera: StudioCamera,
     material: DeskMaterial,
     lamp_on: f32,
     target_lamp: f32,
+    room_light_on: f32,
+    target_room_light: f32,
+    lamp_aim: Vec3,
+    target_lamp_aim: Vec3,
+    dragging_lamp: bool,
+    lamp_drag_start_px: Vec2,
+    lamp_drag_moved: bool,
+    lamp_hover: bool,
+    switch_hover: bool,
+    polaroid_hover: bool,
     desktop_mode: bool,
     screen_idx: usize,
     menu_open: bool,
@@ -127,7 +240,10 @@ impl GpuApp {
         };
         surface.configure(&device, &config);
 
-        let renderer = DeskRenderer::new(&device, surface_format, config.width, config.height);
+        let renderer = DeskRenderer::new(&device, &queue, surface_format, config.width, config.height);
+        if let Some(saved_photo) = load_saved_polaroid_path() {
+            let _ = renderer.load_polaroid_photo(&queue, &saved_photo);
+        }
 
         let egui_ctx = egui::Context::default();
         install_cjk_fonts(&egui_ctx);
@@ -144,6 +260,7 @@ impl GpuApp {
         let egui_renderer = egui_wgpu::Renderer::new(&device, surface_format, None, 1, false);
 
         let fs = FsEngine::new();
+        let default_aim = Vec3::new(-0.35, 0.0, 0.25);
         let mut app = Self {
             window,
             surface,
@@ -157,10 +274,21 @@ impl GpuApp {
             fs,
             items: Vec::new(),
             pending_scan: None,
+            pending_photo: None,
             camera: StudioCamera::new(),
             material: DeskMaterial::Walnut,
             lamp_on: 1.0,
             target_lamp: 1.0,
+            room_light_on: 1.0,
+            target_room_light: 1.0,
+            lamp_aim: default_aim,
+            target_lamp_aim: default_aim,
+            dragging_lamp: false,
+            lamp_drag_start_px: Vec2::ZERO,
+            lamp_drag_moved: false,
+            lamp_hover: false,
+            switch_hover: false,
+            polaroid_hover: false,
             desktop_mode,
             screen_idx,
             menu_open: false,
@@ -225,6 +353,77 @@ impl GpuApp {
         }
     }
 
+    /// True 3D ray-AABB picking for interactive physical desk/wall props:
+    /// right-wall global light switch, Pixar lamp shade (drag to aim!), lamp base switch, and Polaroid frame.
+    fn pick_prop(&self, screen_pos: Vec2) -> Option<InteractiveProp> {
+        let (ro, rd) = self.camera.screen_ray(screen_pos, self.logical_size());
+        let aim_dir = (self.lamp_aim - LAMP_WRIST_POS).normalize_or_zero();
+        let shade_center = LAMP_WRIST_POS + aim_dir * 0.42;
+
+        let boxes = [
+            (
+                InteractiveProp::WallSwitch,
+                WALL_SWITCH_POS - Vec3::new(0.40, 0.50, 0.22),
+                WALL_SWITCH_POS + Vec3::new(0.40, 0.50, 0.22),
+            ),
+            (
+                InteractiveProp::LampShade,
+                shade_center - Vec3::splat(0.62),
+                shade_center + Vec3::splat(0.62),
+            ),
+            (
+                InteractiveProp::LampBaseSwitch,
+                LAMP_BASE_POS - Vec3::new(0.62, 0.05, 0.62),
+                LAMP_BASE_POS + Vec3::new(0.62, 0.28, 0.62),
+            ),
+            (
+                InteractiveProp::Polaroid,
+                POLAROID_POS + Vec3::new(-0.56, 0.0, -0.28),
+                POLAROID_POS + Vec3::new(0.56, 1.32, 0.28),
+            ),
+        ];
+
+        let mut best: Option<(InteractiveProp, f32)> = None;
+        for (prop, bmin, bmax) in boxes {
+            if let Some(t) = ray_aabb(ro, rd, bmin, bmax) {
+                if best.map(|b| t < b.1).unwrap_or(true) {
+                    best = Some((prop, t));
+                }
+            }
+        }
+        best.map(|b| b.0)
+    }
+
+    fn toggle_lamp(&mut self) {
+        self.target_lamp = if self.target_lamp > 0.5 { 0.0 } else { 1.0 };
+        self.show_toast(if self.target_lamp > 0.5 {
+            "皮克斯自然光台灯已开启（可拖动灯罩转向）"
+        } else {
+            "皮克斯台灯已关闭"
+        });
+    }
+
+    fn toggle_room_light(&mut self) {
+        self.target_room_light = if self.target_room_light > 0.5 { 0.0 } else { 1.0 };
+        self.show_toast(if self.target_room_light > 0.5 {
+            "全局室光已开启"
+        } else {
+            "全局室光已关闭（书架灯带与台灯保持照明）"
+        });
+    }
+
+    fn spawn_photo_picker(&mut self) {
+        if self.pending_photo.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.pending_photo = Some(rx);
+        self.show_toast("请选择一张本地照片放入拍立得镜框...");
+        std::thread::spawn(move || {
+            let _ = tx.send(pick_photo_native());
+        });
+    }
+
     /// True 3D ray-AABB picking across BOTH wall-shelf folders and desk files!
     fn pick_item(&self, screen_pos: Vec2, exclude_idx: Option<usize>, folders_only: bool) -> Option<usize> {
         let (ro, rd) = self.camera.screen_ray(screen_pos, self.logical_size());
@@ -279,9 +478,9 @@ impl GpuApp {
                 UiAction::Navigate(p) => self.navigate_to(p),
                 UiAction::GoUp => self.go_up(),
                 UiAction::SetMaterial(m) => self.material = m,
-                UiAction::ToggleLamp => {
-                    self.target_lamp = if self.target_lamp > 0.5 { 0.0 } else { 1.0 };
-                }
+                UiAction::ToggleLamp => self.toggle_lamp(),
+                UiAction::ToggleRoomLight => self.toggle_room_light(),
+                UiAction::PickPolaroidPhoto => self.spawn_photo_picker(),
                 UiAction::ToggleDesktopMode => {
                     let next = !self.desktop_mode;
                     match desktop_mode::set_desktop_embedded_mode(&self.window, next, self.screen_idx) {
@@ -360,6 +559,31 @@ impl GpuApp {
         if button != MouseButton::Left {
             return;
         }
+        // Check physical interactive props first (wall light switch, steerable lamp shade, lamp base switch, Polaroid frame)
+        if let Some(prop) = self.pick_prop(self.cursor_logical) {
+            match prop {
+                InteractiveProp::WallSwitch => {
+                    self.toggle_room_light();
+                    return;
+                }
+                InteractiveProp::LampBaseSwitch => {
+                    self.toggle_lamp();
+                    return;
+                }
+                InteractiveProp::LampShade => {
+                    self.dragging_lamp = true;
+                    self.lamp_drag_start_px = self.cursor_logical;
+                    self.lamp_drag_moved = false;
+                    self.window.set_cursor(CursorIcon::Grabbing);
+                    return;
+                }
+                InteractiveProp::Polaroid => {
+                    self.spawn_photo_picker();
+                    return;
+                }
+            }
+        }
+
         let Some(idx) = self.pick_item(self.cursor_logical, None, false) else {
             self.selected_id = None;
             return;
@@ -405,6 +629,29 @@ impl GpuApp {
     fn handle_pointer_move(&mut self, pos_logical: Vec2) {
         self.cursor_logical = pos_logical;
 
+        // Dragging the Pixar Luxo lamp shade steers the natural-light spotlight across the desk in real time!
+        if self.dragging_lamp {
+            if (pos_logical - self.lamp_drag_start_px).length() > 4.0 {
+                self.lamp_drag_moved = true;
+            }
+            if self.lamp_drag_moved {
+                if self.target_lamp < 0.5 {
+                    self.target_lamp = 1.0;
+                }
+                if let Some(pt) = self.camera.screen_to_desk_plane(pos_logical, self.logical_size()) {
+                    self.target_lamp_aim = Vec3::new(
+                        pt.x.clamp(-4.6, 4.8),
+                        0.0,
+                        pt.z.clamp(-2.5, 2.4),
+                    );
+                }
+            }
+            self.lamp_hover = true;
+            self.switch_hover = false;
+            self.polaroid_hover = false;
+            return;
+        }
+
         if let Some(mut d) = self.drag_obj.take() {
             if (pos_logical - d.start_px).length() > 5.0 {
                 d.moved = true;
@@ -445,6 +692,22 @@ impl GpuApp {
             return;
         }
 
+        let prop = self.pick_prop(pos_logical);
+        self.lamp_hover = matches!(prop, Some(InteractiveProp::LampShade | InteractiveProp::LampBaseSwitch));
+        self.switch_hover = prop == Some(InteractiveProp::WallSwitch);
+        self.polaroid_hover = prop == Some(InteractiveProp::Polaroid);
+
+        if let Some(p) = prop {
+            self.hovered_id = None;
+            self.window.set_cursor(match p {
+                InteractiveProp::LampShade => CursorIcon::Grab,
+                InteractiveProp::WallSwitch | InteractiveProp::LampBaseSwitch | InteractiveProp::Polaroid => {
+                    CursorIcon::Pointer
+                }
+            });
+            return;
+        }
+
         let hit = self.pick_item(pos_logical, None, false);
         self.hovered_id = hit.and_then(|i| self.items.get(i).map(|it| it.id.clone()));
         self.window.set_cursor(match hit.and_then(|i| self.items.get(i)) {
@@ -456,6 +719,13 @@ impl GpuApp {
 
     fn handle_pointer_up(&mut self) {
         self.window.set_cursor(CursorIcon::Default);
+        if self.dragging_lamp {
+            self.dragging_lamp = false;
+            if !self.lamp_drag_moved {
+                self.toggle_lamp();
+            }
+            return;
+        }
         if let Some(d) = self.drag_obj.take() {
             if let Some(item) = self.items.get_mut(d.item_idx) {
                 item.ty = 0.0;
@@ -530,6 +800,23 @@ impl GpuApp {
             }
         }
 
+        // Poll completed native Polaroid photo selection dialog
+        if let Some(rx) = &self.pending_photo {
+            if let Ok(choice) = rx.try_recv() {
+                self.pending_photo = None;
+                if let Some(path) = choice {
+                    match self.renderer.load_polaroid_photo(&self.queue, &path) {
+                        Ok(()) => {
+                            save_polaroid_path(&path);
+                            let fname = path.file_name().unwrap_or_default().to_string_lossy();
+                            self.show_toast(format!("已更换拍立得照片: {fname}"));
+                        }
+                        Err(err) => self.show_toast(err),
+                    }
+                }
+            }
+        }
+
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.05);
         self.last_frame = now;
@@ -543,6 +830,9 @@ impl GpuApp {
         self.camera.update(dt);
         let k = 1.0 - (-12.0 * dt).exp();
         self.lamp_on += (self.target_lamp - self.lamp_on) * k;
+        self.room_light_on += (self.target_room_light - self.room_light_on) * k;
+        let k_aim = 1.0 - (-18.0 * dt).exp();
+        self.lamp_aim = self.lamp_aim.lerp(self.target_lamp_aim, k_aim);
 
         let dragging_idx = self.drag_obj.as_ref().map(|d| d.item_idx);
         let drag_over_folder = self
@@ -612,6 +902,11 @@ impl GpuApp {
         let info = RenderStateInfo {
             material: self.material,
             lamp_on: self.lamp_on,
+            room_light_on: self.room_light_on,
+            lamp_aim: self.lamp_aim,
+            lamp_hover: self.lamp_hover,
+            switch_hover: self.switch_hover,
+            polaroid_hover: self.polaroid_hover,
             time: now.duration_since(self.start_time).as_secs_f32(),
             items: &self.items,
             hovered_id: self.hovered_id.as_deref(),
@@ -641,6 +936,10 @@ impl GpuApp {
                 drag_over_trash,
                 self.material,
                 self.target_lamp > 0.5,
+                self.target_room_light > 0.5,
+                self.lamp_hover,
+                self.switch_hover,
+                self.polaroid_hover,
                 self.desktop_mode,
                 &mut self.menu_open,
                 &mut self.search_query,

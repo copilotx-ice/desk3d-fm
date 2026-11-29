@@ -1,3 +1,5 @@
+use std::path::Path;
+
 use bytemuck::{Pod, Zeroable};
 use chrono::{Local, Timelike};
 use glam::{Mat4, Quat, Vec3};
@@ -6,15 +8,20 @@ use wgpu::util::DeviceExt;
 use crate::camera::StudioCamera;
 use crate::fs_engine::{DeskItem, FileKind, BINDER_D, BINDER_H, BINDER_W, SHELF_Y, SHELF_Z};
 use crate::mesh::{
-    make_beveled_box, make_ceramic_mug, make_clock_case, make_curved_binder, make_cylinder,
-    make_luxo_shade, make_sphere, make_spring_coil, MeshData, Vertex,
+    make_beveled_box, make_ceramic_mug, make_curved_binder, make_cylinder, make_luxo_shade,
+    make_mesh_bin, make_sphere, make_spring_coil, MeshData, Vertex,
 };
 
 pub const MSAA_SAMPLES: u32 = 4;
 const SHADOW_MAP_SIZE: u32 = 2048;
+const POLAROID_TEX_SIZE: u32 = 512;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 pub const TRASH_POS: Vec3 = Vec3::new(4.85, 0.0, 1.85);
+pub const WALL_SWITCH_POS: Vec3 = Vec3::new(5.58, 2.38, -3.26);
+pub const POLAROID_POS: Vec3 = Vec3::new(3.48, 0.0, -1.60);
+pub const LAMP_BASE_POS: Vec3 = Vec3::new(-5.18, 0.0, -1.42);
+pub const LAMP_WRIST_POS: Vec3 = Vec3::new(-4.42, 2.38, -0.94);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeskMaterial {
@@ -30,23 +37,23 @@ impl DeskMaterial {
             Self::Walnut => (
                 [0.25, 0.135, 0.075],
                 [0.13, 0.068, 0.036],
-                [0.038, 0.155, 0.105], // Classic OLFA/Tamiya deep emerald cutting mat
-                [0.72, 0.88, 0.78],    // Crisp pale mint-ivory drafting grid ink
+                [0.038, 0.155, 0.105],
+                [0.72, 0.88, 0.78],
                 [0.018, 0.017, 0.016],
                 [0.088, 0.082, 0.076],
             ),
             Self::Obsidian => (
                 [0.055, 0.068, 0.095],
                 [0.026, 0.034, 0.050],
-                [0.055, 0.066, 0.082], // Matte charcoal graphite cutting mat
-                [0.64, 0.76, 0.86],    // Cool drafting silver-cyan grid ink
+                [0.055, 0.066, 0.082],
+                [0.64, 0.76, 0.86],
                 [0.008, 0.011, 0.020],
                 [0.038, 0.046, 0.066],
             ),
             Self::Oak => (
                 [0.52, 0.38, 0.23],
                 [0.37, 0.25, 0.14],
-                [0.042, 0.168, 0.115], // Classic architect green cutting mat on light oak
+                [0.042, 0.168, 0.115],
                 [0.78, 0.92, 0.84],
                 [0.095, 0.098, 0.105],
                 [0.26, 0.255, 0.245],
@@ -60,8 +67,9 @@ impl DeskMaterial {
 struct SceneUniforms {
     view_proj: [[f32; 4]; 4],
     light_view_proj: [[f32; 4]; 4],
-    cam_pos: [f32; 4],
-    lamp_pos: [f32; 4],
+    cam_pos: [f32; 4],  // xyz = eye, w = lamp_on
+    lamp_pos: [f32; 4], // xyz = bulb pos, w = room_light_on
+    lamp_dir: [f32; 4], // xyz = spotlight aim direction, w = time
     bg_color: [f32; 4],
 }
 
@@ -142,7 +150,6 @@ impl InstanceRaw {
         Self::from_quat(pos, q, scale, color, color2, emissive, metallic, roughness, clearcoat, mat_type, seed)
     }
 
-    /// Connect two 3D points `a` and `b` exactly with an aligned Y-axis rod/spring mesh!
     #[allow(clippy::too_many_arguments)]
     fn between(
         a: Vec3,
@@ -241,6 +248,11 @@ impl InstancedMesh {
 pub struct RenderStateInfo<'a> {
     pub material: DeskMaterial,
     pub lamp_on: f32,
+    pub room_light_on: f32,
+    pub lamp_aim: Vec3,
+    pub lamp_hover: bool,
+    pub switch_hover: bool,
+    pub polaroid_hover: bool,
     pub time: f32,
     pub items: &'a [DeskItem],
     pub hovered_id: Option<&'a str>,
@@ -272,6 +284,7 @@ pub struct DeskRenderer {
     shadow_bind_group: wgpu::BindGroup,
     bind_group: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
+    polaroid_tex: wgpu::Texture,
 
     post_bgl: wgpu::BindGroupLayout,
     post_sampler: wgpu::Sampler,
@@ -281,7 +294,7 @@ pub struct DeskRenderer {
     cyls: InstancedMesh,
     spheres: InstancedMesh,
     springs: InstancedMesh,
-    clock_cases: InstancedMesh,
+    mesh_bins: InstancedMesh,
     binders: InstancedMesh,
     mugs: InstancedMesh,
     luxo_shades: InstancedMesh,
@@ -290,6 +303,7 @@ pub struct DeskRenderer {
 impl DeskRenderer {
     pub fn new(
         device: &wgpu::Device,
+        queue: &wgpu::Queue,
         surface_format: wgpu::TextureFormat,
         width: u32,
         height: u32,
@@ -335,6 +349,33 @@ impl DeskRenderer {
             compare: Some(wgpu::CompareFunction::LessEqual),
             ..Default::default()
         });
+
+        // 512x512 sRGB Polaroid photo GPU texture (holds default sunset OR user-chosen real photo!)
+        let polaroid_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("polaroid-photo-tex"),
+            size: wgpu::Extent3d {
+                width: POLAROID_TEX_SIZE,
+                height: POLAROID_TEX_SIZE,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let polaroid_view = polaroid_tex.create_view(&Default::default());
+        let polaroid_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("polaroid-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let default_rgba = generate_default_polaroid_rgba(POLAROID_TEX_SIZE);
+        upload_polaroid_rgba(queue, &polaroid_tex, &default_rgba);
 
         let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shadow-bgl"),
@@ -387,6 +428,22 @@ impl DeskRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -396,6 +453,8 @@ impl DeskRenderer {
                 wgpu::BindGroupEntry { binding: 0, resource: uniform_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&shadow_view) },
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&shadow_sampler) },
+                wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&polaroid_view) },
+                wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&polaroid_samp) },
             ],
         });
 
@@ -556,11 +615,11 @@ impl DeskRenderer {
 
         let targets = create_post_targets(device, &post_bgl, &post_sampler, width, height);
 
-        let boxes = InstancedMesh::new(device, &make_beveled_box(0.045), 1024);
+        let boxes = InstancedMesh::new(device, &make_beveled_box(0.045), 1152);
         let cyls = InstancedMesh::new(device, &make_cylinder(40), 256);
         let spheres = InstancedMesh::new(device, &make_sphere(16, 24), 32);
         let springs = InstancedMesh::new(device, &make_spring_coil(11, 10), 16);
-        let clock_cases = InstancedMesh::new(device, &make_clock_case(44), 4);
+        let mesh_bins = InstancedMesh::new(device, &make_mesh_bin(48), 4);
         let binders = InstancedMesh::new(device, &make_curved_binder(), 64);
         let mugs = InstancedMesh::new(device, &make_ceramic_mug(36), 8);
         let luxo_shades = InstancedMesh::new(device, &make_luxo_shade(44), 4);
@@ -575,6 +634,7 @@ impl DeskRenderer {
             shadow_bind_group,
             bind_group,
             shadow_view,
+            polaroid_tex,
             post_bgl,
             post_sampler,
             targets,
@@ -582,7 +642,7 @@ impl DeskRenderer {
             cyls,
             spheres,
             springs,
-            clock_cases,
+            mesh_bins,
             binders,
             mugs,
             luxo_shades,
@@ -593,16 +653,30 @@ impl DeskRenderer {
         self.targets = create_post_targets(device, &self.post_bgl, &self.post_sampler, width, height);
     }
 
-    /// Build the iconic Pixar Luxo Jr. articulated dual-arm spring desk lamp!
-    fn build_pixar_luxo_lamp(&mut self, lamp_on: f32) -> Vec3 {
-        let base = Vec3::new(-5.18, 0.0, -1.42);
-        // Classic Pixar Luxo Jr. warm satin ivory-silver lacquer + polished steel rods & springs + charcoal joints
-        let enamel = [0.80, 0.78, 0.74];
+    /// Decode a user-selected local photo (.png/.jpg/.webp), square-crop to 512x512, and upload to GPU!
+    pub fn load_polaroid_photo(&self, queue: &wgpu::Queue, path: &Path) -> Result<(), String> {
+        let img = image::open(path).map_err(|e| format!("无法读取图片: {e}"))?;
+        let (w, h) = (img.width(), img.height());
+        let side = w.min(h);
+        let cx = (w - side) / 2;
+        let cy = (h - side) / 2;
+        let cropped = img.crop_imm(cx, cy, side, side);
+        let resized = cropped
+            .resize_exact(POLAROID_TEX_SIZE, POLAROID_TEX_SIZE, image::imageops::FilterType::Triangle)
+            .to_rgba8();
+        upload_polaroid_rgba(queue, &self.polaroid_tex, resized.as_raw());
+        Ok(())
+    }
+
+    /// Steerable Pixar Luxo Jr. articulated dual-arm spring lamp with Natural Light bulb!
+    fn build_pixar_luxo_lamp(&mut self, lamp_on: f32, lamp_aim: Vec3, hover: bool) -> (Vec3, Vec3) {
+        let base = LAMP_BASE_POS;
+        let enamel = if hover { [0.88, 0.86, 0.82] } else { [0.80, 0.78, 0.74] };
         let chrome = [0.76, 0.78, 0.82];
         let dark_joint = [0.11, 0.12, 0.15];
         let brass = [0.82, 0.64, 0.28];
 
-        // 1) Weighted stepped circular domed base + crimson power switch
+        // Weighted stepped domed circular base + clickable crimson power switch
         self.cyls.push(InstanceRaw::new(
             base + Vec3::new(0.0, 0.045, 0.0), Vec3::ZERO, Vec3::new(1.06, 0.09, 1.06),
             enamel, enamel, [0.0; 3], 0.25, 0.22, 0.75, 0, 0.0,
@@ -611,33 +685,28 @@ impl DeskRenderer {
             base + Vec3::new(0.0, 0.115, 0.0), Vec3::ZERO, Vec3::new(0.82, 0.075, 0.82),
             enamel, enamel, [0.0; 3], 0.25, 0.22, 0.75, 0, 0.0,
         ));
-        // Little crimson power rocker button sitting on front-right rim of base
         self.boxes.push(InstanceRaw::new(
-            base + Vec3::new(0.28, 0.135, 0.24), Vec3::new(0.0, 0.6, 0.0), Vec3::new(0.11, 0.06, 0.08),
-            [0.82, 0.14, 0.14], [0.82, 0.14, 0.14], [0.18 * lamp_on, 0.02, 0.02], 0.1, 0.3, 0.5, 0, 0.0,
+            base + Vec3::new(0.28, 0.135, 0.24), Vec3::new(0.0, 0.6, 0.0), Vec3::new(0.13, 0.065, 0.09),
+            [0.85, 0.15, 0.14], [0.85, 0.15, 0.14], [0.28 * lamp_on, 0.03, 0.03], 0.1, 0.3, 0.5, 0, 0.0,
         ));
-        // Base swivel turret stem
         self.cyls.push(InstanceRaw::new(
             base + Vec3::new(0.0, 0.22, 0.0), Vec3::ZERO, Vec3::new(0.24, 0.16, 0.24),
             chrome, chrome, [0.0; 3], 0.94, 0.16, 0.4, 5, 0.0,
         ));
 
-        // 2) Exact 3D Kinematic Joint Coordinates (angled gracefully toward center cutting mat!)
         let p_base = base + Vec3::new(0.0, 0.30, 0.0);
         let p_elbow = base + Vec3::new(-0.34, 1.48, -0.18);
-        let p_wrist = base + Vec3::new(0.76, 2.38, 0.48);
+        let p_wrist = LAMP_WRIST_POS;
 
-        // Direction perpendicular in XZ to offset parallel double rods cleanly
         let side = Vec3::new(-0.42, 0.0, 0.91).normalize();
         let fwd_off = Vec3::new(0.09, 0.0, 0.04);
 
-        // Lower joint bracket & bolt
         self.boxes.push(InstanceRaw::new(
             p_base, Vec3::new(0.0, 0.42, 0.0), Vec3::new(0.22, 0.14, 0.22),
             dark_joint, dark_joint, [0.0; 3], 0.82, 0.28, 0.2, 5, 0.0,
         ));
 
-        // 3) Lower Parallel Dual-Bar Arm (4 slender precision tubes: 2 front + 2 back!) + 2 Helical Coil Springs!
+        // Lower parallel dual bars + 2 REAL 3D helical coil springs
         for s in [-0.075_f32, 0.075] {
             let off_s = side * s;
             self.cyls.push(InstanceRaw::between(
@@ -648,7 +717,6 @@ impl DeskRenderer {
                 p_base + off_s + fwd_off * 0.8, p_elbow + off_s + fwd_off * 0.8,
                 0.032, chrome, 0.94, 0.16, 0.35, 5,
             ));
-            // REAL 3D HELICAL TENSION SPRING flanking both sides of the lower arm!
             let sp_a = p_base + off_s * 1.45 + Vec3::new(0.08, 0.05, 0.02);
             let sp_b = p_base.lerp(p_elbow, 0.78) + off_s * 1.45 - Vec3::new(0.04, 0.0, 0.02);
             self.springs.push(InstanceRaw::between(
@@ -656,7 +724,7 @@ impl DeskRenderer {
             ));
         }
 
-        // 4) Iconic Circular Elbow Knuckle Joint + Brushed Brass Wingnut Caps
+        // Elbow knuckle & brass wingnuts
         self.cyls.push(InstanceRaw::between(
             p_elbow - side * 0.14, p_elbow + side * 0.14,
             0.20, dark_joint, 0.84, 0.26, 0.25, 5,
@@ -666,7 +734,7 @@ impl DeskRenderer {
             0.10, brass, 0.95, 0.18, 0.45, 5,
         ));
 
-        // 5) Upper Parallel Articulated Arm + Upper Helical Tension Spring!
+        // Upper parallel arm + upper helical spring
         for s in [-0.058_f32, 0.058] {
             let off_s = side * s;
             self.cyls.push(InstanceRaw::between(
@@ -680,24 +748,21 @@ impl DeskRenderer {
                 0.028, chrome, 0.94, 0.16, 0.35, 5,
             ));
         }
-        // Upper tension spring running cleanly along top of upper arm!
         self.springs.push(InstanceRaw::between(
             p_elbow + Vec3::new(0.06, 0.12, 0.04),
             p_elbow.lerp(p_wrist, 0.72) + Vec3::new(0.0, 0.11, 0.0),
             0.095, chrome, 0.96, 0.16, 0.4, 5,
         ));
 
-        // 6) Wrist Swivel Joint + Iconic Pixar Luxo Jr. Flared Bell Shade!
+        // Swivel wrist + steerable Luxo flared bell shade aiming straight at `lamp_aim`!
         self.spheres.push(InstanceRaw::new(
             p_wrist, Vec3::ZERO, Vec3::splat(0.16),
             dark_joint, dark_joint, [0.0; 3], 0.85, 0.24, 0.3, 5, 0.0,
         ));
-        // Aim lamp shade toward the center of the cutting mat (0.0, 0.0, 0.25)
-        let aim_target = Vec3::new(-0.35, 0.0, 0.25);
-        let aim_dir = (aim_target - p_wrist).normalize();
-        // Luxo shade opens toward -Y in local space, so align -Y with aim_dir (i.e. +Y with -aim_dir)!
+        let aim_dir = (lamp_aim - p_wrist).normalize_or_zero();
         let shade_q = Quat::from_rotation_arc(Vec3::Y, -aim_dir);
         let shade_center = p_wrist + aim_dir * 0.40;
+        let hover_em = if hover { [0.14, 0.12, 0.08] } else { [0.0; 3] };
 
         self.luxo_shades.push(InstanceRaw::from_quat(
             shade_center,
@@ -705,14 +770,13 @@ impl DeskRenderer {
             Vec3::new(0.96, 0.92, 0.96),
             enamel,
             enamel,
-            [0.0; 3],
+            hover_em,
             0.28,
             0.20,
             0.82,
             0,
             0.0,
         ));
-        // Rear dark heat-vent neck ring on top of Luxo shade
         self.cyls.push(InstanceRaw::from_quat(
             p_wrist + aim_dir * 0.04,
             shade_q,
@@ -727,16 +791,16 @@ impl DeskRenderer {
             0.0,
         ));
 
-        // 7) Glowing Warm Frosted Tungsten Spherical Bulb nestled inside the Luxo bell shade!
+        // Clean High-CRI Natural Light Frosted Glass Spherical Bulb inside the Luxo shade!
         let bulb_pos = p_wrist + aim_dir * 0.56;
-        let lg = lamp_on * 3.8 + 0.35;
+        let lg = lamp_on * 4.0 + 0.12;
         self.spheres.push(InstanceRaw::new(
             bulb_pos,
             Vec3::ZERO,
             Vec3::splat(0.30),
-            [1.0, 0.94, 0.82],
-            [1.0, 0.94, 0.82],
-            [lg, lg * 0.82, lg * 0.52],
+            [1.0, 0.98, 0.94],
+            [1.0, 0.98, 0.94],
+            [lg, lg * 0.95, lg * 0.86],
             0.04,
             0.18,
             0.6,
@@ -744,436 +808,333 @@ impl DeskRenderer {
             0.0,
         ));
 
-        bulb_pos
+        (bulb_pos, aim_dir)
     }
 
-    /// Build a realistic sculpted Braun / Leica-inspired Round Mechanical Analog Desk Clock
-    /// with 12 physical metallic hour indices and LIVE moving 3D Hour / Minute / Red Second hands!
-    fn build_analog_desk_clock(&mut self) {
-        let center = Vec3::new(5.05, 0.56, -1.48);
-        // Slightly turned toward viewer & tilted back ergonomically (-12 deg)
-        let clock_q = Quat::from_euler(glam::EulerRot::YXZ, -0.26, -0.18, 0.0);
-        // Clock case mesh axis is +Y; rotate +90 deg around X so front bezel faces local +Z!
-        let case_q = clock_q * Quat::from_rotation_x(std::f32::consts::FRAC_PI_2);
+    /// Build a Real 3D Physical Wall Rocker Light Switch on the right wall!
+    /// Turning it OFF kills global room lighting while shelf LEDs & Pixar lamp stay 100% ON!
+    fn build_wall_light_switch(&mut self, room_on: f32, hover: bool) {
+        let p = WALL_SWITCH_POS;
+        let plate_col = if hover { [0.88, 0.86, 0.82] } else { [0.80, 0.78, 0.74] };
+        let brass = [0.82, 0.64, 0.28];
 
-        let housing_col = [0.13, 0.14, 0.17];
-        let brass = [0.80, 0.64, 0.30];
-        let dial_ivory = [0.91, 0.89, 0.83];
-        let hand_dark = [0.09, 0.10, 0.12];
-        let sec_red = [0.88, 0.15, 0.12];
-
-        // 1) Twin machined brass feet supporting the round clock cleanly on the wooden desk
-        for fx in [-0.28_f32, 0.28] {
-            let foot_pos = center + clock_q * Vec3::new(fx, -0.49, -0.02);
+        // Wall mounting face plate
+        self.boxes.push(InstanceRaw::new(
+            p, Vec3::ZERO, Vec3::new(0.54, 0.82, 0.05),
+            plate_col, plate_col, if hover { [0.08, 0.08, 0.07] } else { [0.0; 3] },
+            0.18, 0.34, 0.45, 5, 0.0,
+        ));
+        // Dark recessed inner switch frame
+        self.boxes.push(InstanceRaw::new(
+            p + Vec3::new(0.0, 0.0, 0.025), Vec3::ZERO, Vec3::new(0.28, 0.46, 0.03),
+            [0.10, 0.11, 0.13], [0.10, 0.11, 0.13], [0.0; 3], 0.3, 0.5, 0.1, 0, 0.0,
+        ));
+        // Physical tilting 3D rocker paddle (tilts UP when ON, DOWN when OFF!)
+        let tilt = -0.22 + (1.0 - room_on) * 0.44;
+        self.boxes.push(InstanceRaw::new(
+            p + Vec3::new(0.0, 0.0, 0.055), Vec3::new(tilt, 0.0, 0.0), Vec3::new(0.22, 0.38, 0.07),
+            [0.92, 0.90, 0.86], [0.92, 0.90, 0.86], [0.0; 3], 0.12, 0.28, 0.55, 0, 0.0,
+        ));
+        // Subtle glowing amber night-finder pilot LED bar on switch (brighter when room is dark!)
+        let pilot = 0.5 + (1.0 - room_on) * 1.9;
+        self.boxes.push(InstanceRaw::new(
+            p + Vec3::new(0.0, 0.26, 0.032), Vec3::ZERO, Vec3::new(0.14, 0.028, 0.015),
+            [1.0, 0.78, 0.36], [1.0, 0.78, 0.36], [pilot, pilot * 0.68, pilot * 0.22], 0.1, 0.2, 0.0, 0, 0.0,
+        ));
+        // Top & bottom tiny brass mounting screws
+        for sy in [-0.32_f32, 0.32] {
             self.cyls.push(InstanceRaw::new(
-                Vec3::new(foot_pos.x, 0.055, foot_pos.z),
-                Vec3::ZERO,
-                Vec3::new(0.11, 0.11, 0.11),
-                brass,
-                brass,
-                [0.0; 3],
-                0.95,
-                0.18,
-                0.4,
-                5,
-                0.0,
+                p + Vec3::new(0.0, sy, 0.028), Vec3::new(std::f32::consts::FRAC_PI_2, 0.0, 0.0),
+                Vec3::new(0.045, 0.018, 0.045), brass, brass, [0.0; 3], 0.95, 0.18, 0.4, 5, 0.0,
             ));
         }
+    }
 
-        // 2) Sculpted Recessed Round Machined Aluminum Case (diameter 1.04, depth 0.34)
-        self.clock_cases.push(InstanceRaw::from_quat(
-            center,
-            case_q,
-            Vec3::new(1.04, 0.34, 1.04),
-            housing_col,
-            housing_col,
-            [0.0; 3],
-            0.88,
-            0.22,
-            0.38,
-            5,
-            0.0,
+    /// Build a Modern Big-Digit 3D 7-Segment LED Desk Clock (HH:MM with glowing 3D digits!)
+    fn build_big_digit_led_clock(&mut self, wood1: [f32; 3], wood2: [f32; 3]) {
+        let center = Vec3::new(5.05, 0.36, -1.55);
+        let q = Quat::from_euler(glam::EulerRot::YXZ, -0.24, -0.14, 0.0);
+
+        // Beveled walnut wood outer shell + brushed aluminum rear feet
+        self.boxes.push(InstanceRaw::from_quat(
+            center, q, Vec3::new(1.58, 0.72, 0.40),
+            wood1, wood2, [0.0; 3], 0.08, 0.34, 0.55, 1, 2.5,
+        ));
+        // Smoked dark glossy glass front display bezel
+        self.boxes.push(InstanceRaw::from_quat(
+            center + q * Vec3::new(0.0, 0.0, 0.185), q, Vec3::new(1.44, 0.58, 0.045),
+            [0.025, 0.028, 0.036], [0.025, 0.028, 0.036], [0.0; 3], 0.15, 0.06, 0.98, 0, 0.0,
         ));
 
-        // 3) Matte Warm-Ivory Recessed Dial Plate
-        let dial_z = 0.095_f32;
-        self.cyls.push(InstanceRaw::from_quat(
-            center + clock_q * Vec3::new(0.0, 0.0, dial_z - 0.012),
-            case_q,
-            Vec3::new(0.89, 0.024, 0.89),
-            dial_ivory,
-            dial_ivory,
-            [0.02, 0.02, 0.018],
-            0.04,
-            0.68,
-            0.12,
-            0,
-            0.0,
-        ));
-
-        // 4) 12 Real 3D Physical Raised Metallic Hour Tick Marks around the Dial!
-        for h in 0..12 {
-            let ang = (h as f32 / 12.0) * std::f32::consts::TAU;
-            let major = h % 3 == 0;
-            let r = 0.365_f32;
-            let local_pos = Vec3::new(ang.sin() * r, ang.cos() * r, dial_z + 0.006);
-            let tick_q = clock_q * Quat::from_rotation_z(-ang);
-            self.boxes.push(InstanceRaw::from_quat(
-                center + clock_q * local_pos,
-                tick_q,
-                Vec3::new(if major { 0.030 } else { 0.016 }, if major { 0.095 } else { 0.060 }, 0.014),
-                if major { hand_dark } else { [0.24, 0.25, 0.28] },
-                hand_dark,
-                [0.0; 3],
-                0.78,
-                0.24,
-                0.2,
-                5,
-                0.0,
-            ));
-        }
-
-        // 5) REAL LIVE LOCAL TIME -> SMOOTH 3D PHYSICAL HOUR, MINUTE & SWEEPING RED SECOND HANDS!
+        // Render REAL 3D Glowing 7-Segment Large Digits (HH : MM)
         let now = Local::now();
-        let sec = now.second() as f32 + (now.nanosecond() as f32 * 1e-9);
-        let min = now.minute() as f32 + sec / 60.0;
-        let hr = (now.hour() % 12) as f32 + min / 60.0;
+        let h = now.hour();
+        let m = now.minute();
+        let blink = (now.second() % 2 == 0) as u8;
+        let digits = [(h / 10) as u8, (h % 10) as u8, (m / 10) as u8, (m % 10) as u8];
+        let xs = [-0.47_f32, -0.18, 0.18, 0.47];
+        let led_z = 0.212_f32;
 
-        let ang_sec = (sec / 60.0) * std::f32::consts::TAU;
-        let ang_min = (min / 60.0) * std::f32::consts::TAU;
-        let ang_hr = (hr / 12.0) * std::f32::consts::TAU;
+        // 7-segment bitmask: bit 0=top, 1=top-right, 2=bot-right, 3=bottom, 4=bot-left, 5=top-left, 6=mid
+        const SEG_MASK: [u8; 10] = [
+            0b0111111, // 0
+            0b0000110, // 1
+            0b1011011, // 2
+            0b1001111, // 3
+            0b1100110, // 4
+            0b1101101, // 5
+            0b1111101, // 6
+            0b0000111, // 7
+            0b1111111, // 8
+            0b1101111, // 9
+        ];
 
-        // Hour hand
-        let q_hr = clock_q * Quat::from_rotation_z(-ang_hr);
-        self.boxes.push(InstanceRaw::from_quat(
-            center + clock_q * Vec3::new(ang_hr.sin() * 0.11, ang_hr.cos() * 0.11, dial_z + 0.020),
-            q_hr,
-            Vec3::new(0.034, 0.25, 0.012),
-            hand_dark,
-            hand_dark,
+        let led_col = [1.0, 0.90, 0.72];
+        let led_em_on = [2.2, 1.55, 0.85];  // Warm amber-white big LED digits with HDR Bloom!
+        let led_em_off = [0.015, 0.015, 0.018];
+
+        let dw = 0.18_f32;
+        let dh = 0.38_f32;
+        let th = 0.036_f32;
+
+        for (d_idx, &dig) in digits.iter().enumerate() {
+            let mask = SEG_MASK[(dig % 10) as usize];
+            let ox = xs[d_idx];
+            // (local_x, local_y, sx, sy) for segments 0..7
+            let segs = [
+                (0.0,        dh * 0.5,  dw, th),        // 0: top
+                (dw * 0.5,   dh * 0.25, th, dh * 0.46), // 1: top-right
+                (dw * 0.5,  -dh * 0.25, th, dh * 0.46), // 2: bot-right
+                (0.0,       -dh * 0.5,  dw, th),        // 3: bottom
+                (-dw * 0.5, -dh * 0.25, th, dh * 0.46), // 4: bot-left
+                (-dw * 0.5,  dh * 0.25, th, dh * 0.46), // 5: top-left
+                (0.0,        0.0,       dw, th),        // 6: middle
+            ];
+            for (bit, &(sx, sy, w, h_seg)) in segs.iter().enumerate() {
+                let on = (mask & (1 << bit)) != 0;
+                if !on {
+                    continue;
+                }
+                self.boxes.push(InstanceRaw::from_quat(
+                    center + q * Vec3::new(ox + sx, sy, led_z),
+                    q,
+                    Vec3::new(w, h_seg, 0.016),
+                    led_col,
+                    led_col,
+                    if on { led_em_on } else { led_em_off },
+                    0.05,
+                    0.2,
+                    0.0,
+                    0,
+                    0.0,
+                ));
+            }
+        }
+
+        // Pulsing LED colon dots `:`
+        if blink == 1 {
+            for cy in [-0.085_f32, 0.085] {
+                self.boxes.push(InstanceRaw::from_quat(
+                    center + q * Vec3::new(0.0, cy, led_z),
+                    q,
+                    Vec3::new(0.040, 0.040, 0.016),
+                    led_col,
+                    led_col,
+                    led_em_on,
+                    0.05,
+                    0.2,
+                    0.0,
+                    0,
+                    0.0,
+                ));
+            }
+        }
+    }
+
+    /// Build a Classic Polaroid Instant Photo Standing Frame just to the left of the Clock!
+    fn build_polaroid_frame(&mut self, wood1: [f32; 3], wood2: [f32; 3], hover: bool) {
+        let base = POLAROID_POS;
+        let q = Quat::from_euler(glam::EulerRot::YXZ, -0.16, -0.15, 0.0);
+
+        // Minimalist slotted walnut wood card stand resting on desk
+        self.boxes.push(InstanceRaw::new(
+            base + Vec3::new(0.0, 0.055, 0.0),
+            Vec3::new(0.0, -0.16, 0.0),
+            Vec3::new(0.84, 0.11, 0.28),
+            wood1,
+            wood2,
             [0.0; 3],
-            0.75,
-            0.26,
-            0.25,
-            5,
-            0.0,
+            0.08,
+            0.36,
+            0.5,
+            1,
+            4.2,
         ));
 
-        // Minute hand
-        let q_min = clock_q * Quat::from_rotation_z(-ang_min);
-        self.boxes.push(InstanceRaw::from_quat(
-            center + clock_q * Vec3::new(ang_min.sin() * 0.155, ang_min.cos() * 0.155, dial_z + 0.032),
-            q_min,
-            Vec3::new(0.024, 0.35, 0.010),
-            hand_dark,
-            hand_dark,
-            [0.0; 3],
-            0.78,
-            0.24,
-            0.25,
-            5,
-            0.0,
-        ));
+        // Iconic Polaroid instant photo paper frame (wider classic white chin at bottom!)
+        let card_center = base + Vec3::new(0.0, 0.64, -0.02);
+        let paper_col = if hover { [0.99, 0.98, 0.95] } else { [0.94, 0.93, 0.89] };
+        let hover_em = if hover { [0.14, 0.13, 0.11] } else { [0.0; 3] };
 
-        // Sweeping Crimson-Red Second hand (Dieter Rams / Braun signature accent!)
-        let q_sec = clock_q * Quat::from_rotation_z(-ang_sec);
         self.boxes.push(InstanceRaw::from_quat(
-            center + clock_q * Vec3::new(ang_sec.sin() * 0.145, ang_sec.cos() * 0.145, dial_z + 0.044),
-            q_sec,
-            Vec3::new(0.011, 0.39, 0.008),
-            sec_red,
-            sec_red,
-            [0.18, 0.02, 0.02],
-            0.35,
-            0.25,
-            0.4,
+            card_center,
+            q,
+            Vec3::new(0.96, 1.16, 0.036),
+            paper_col,
+            paper_col,
+            hover_em,
+            0.02,
+            0.62,
+            0.22,
             0,
             0.0,
         ));
 
-        // Brushed brass central pinion cap
-        self.cyls.push(InstanceRaw::from_quat(
-            center + clock_q * Vec3::new(0.0, 0.0, dial_z + 0.048),
-            case_q,
-            Vec3::new(0.068, 0.026, 0.068),
-            brass,
-            brass,
-            [0.0; 3],
-            0.96,
-            0.16,
-            0.45,
-            5,
+        // Glossy instant-film square photo area displaying REAL user-chosen GPU texture (mat_type = 9!)
+        self.boxes.push(InstanceRaw::from_quat(
+            card_center + q * Vec3::new(0.0, 0.085, 0.018),
+            q,
+            Vec3::new(0.82, 0.82, 0.012),
+            [1.0, 1.0, 1.0],
+            [1.0, 1.0, 1.0],
+            [0.04, 0.04, 0.04],
+            0.04,
+            0.12,
+            0.95, // Real glossy Polaroid instant-film clearcoat reflection!
+            9,
             0.0,
         ));
     }
 
-    fn build_scene_instances(&mut self, info: &RenderStateInfo<'_>) -> Vec3 {
+    fn build_scene_instances(&mut self, info: &RenderStateInfo<'_>) -> (Vec3, Vec3) {
         self.boxes.clear();
         self.cyls.clear();
         self.spheres.clear();
         self.springs.clear();
-        self.clock_cases.clear();
+        self.mesh_bins.clear();
         self.binders.clear();
         self.mugs.clear();
         self.luxo_shades.clear();
 
         let (wood1, wood2, mat_col, mat_ink, _, wall_col) = info.material.colors();
 
-        // 1. Matte Architectural Micro-Plaster Studio Back Wall
+        // 1. Studio Back Wall + Acoustic Walnut Wood-Slat Backdrop
         self.boxes.push(InstanceRaw::new(
-            Vec3::new(0.0, 3.2, -3.48),
-            Vec3::ZERO,
-            Vec3::new(28.0, 15.0, 0.35),
-            wall_col,
-            wall_col,
-            [0.0; 3],
-            0.02,
-            0.92,
-            0.0,
-            7,
-            0.0,
+            Vec3::new(0.0, 3.2, -3.48), Vec3::ZERO, Vec3::new(28.0, 15.0, 0.35),
+            wall_col, wall_col, [0.0; 3], 0.02, 0.92, 0.0, 7, 0.0,
         ));
-
-        // Acoustic Wood-Slat Wall Backdrop behind the 3 shelves (using mat_type=0 dark felt)
         self.boxes.push(InstanceRaw::new(
-            Vec3::new(0.0, 3.1, -3.29),
-            Vec3::ZERO,
-            Vec3::new(10.6, 6.2, 0.05),
-            [0.024, 0.026, 0.030],
-            [0.024, 0.026, 0.030],
-            [0.0; 3],
-            0.02,
-            0.95,
-            0.0,
-            0,
-            0.0,
+            Vec3::new(0.0, 3.1, -3.29), Vec3::ZERO, Vec3::new(10.6, 6.2, 0.05),
+            [0.024, 0.026, 0.030], [0.024, 0.026, 0.030], [0.0; 3], 0.02, 0.95, 0.0, 0, 0.0,
         ));
         for s in 0..30 {
             let sx = -5.08 + s as f32 * 0.35;
             self.boxes.push(InstanceRaw::new(
-                Vec3::new(sx, 3.1, -3.22),
-                Vec3::ZERO,
-                Vec3::new(0.18, 6.1, 0.09),
-                wood1,
-                wood2,
-                [0.0; 3],
-                0.06,
-                0.42,
-                0.35,
-                1,
-                s as f32 * 0.31,
+                Vec3::new(sx, 3.1, -3.22), Vec3::ZERO, Vec3::new(0.18, 6.1, 0.09),
+                wood1, wood2, [0.0; 3], 0.06, 0.42, 0.35, 1, s as f32 * 0.31,
             ));
         }
 
-        // 2. THREE WALL-MOUNTED FLOATING SHELVES
-        let shelf_led = 1.05 + info.lamp_on * 2.1;
+        // 2. THREE WALL-MOUNTED FLOATING SHELVES (LED strips stay 100% ON even when room light switch is OFF!)
+        let shelf_led = 2.6;
         for &sy in &SHELF_Y {
             self.boxes.push(InstanceRaw::new(
-                Vec3::new(0.0, sy - 0.06, SHELF_Z),
-                Vec3::ZERO,
-                Vec3::new(9.65, 0.12, 1.14),
-                wood1,
-                wood2,
-                [0.0; 3],
-                0.08,
-                0.34,
-                0.60,
-                1,
-                sy,
+                Vec3::new(0.0, sy - 0.06, SHELF_Z), Vec3::ZERO, Vec3::new(9.65, 0.12, 1.14),
+                wood1, wood2, [0.0; 3], 0.08, 0.34, 0.60, 1, sy,
             ));
             for bx in [-4.0_f32, 0.0, 4.0] {
                 self.boxes.push(InstanceRaw::new(
-                    Vec3::new(bx, sy - 0.24, -3.14),
-                    Vec3::ZERO,
-                    Vec3::new(0.10, 0.28, 0.14),
-                    [0.72, 0.56, 0.26],
-                    [0.72, 0.56, 0.26],
-                    [0.0; 3],
-                    0.94,
-                    0.20,
-                    0.4,
-                    5,
-                    0.0,
+                    Vec3::new(bx, sy - 0.24, -3.14), Vec3::ZERO, Vec3::new(0.10, 0.28, 0.14),
+                    [0.72, 0.56, 0.26], [0.72, 0.56, 0.26], [0.0; 3], 0.94, 0.20, 0.4, 5, 0.0,
                 ));
                 self.boxes.push(InstanceRaw::new(
-                    Vec3::new(bx, sy - 0.14, -2.76),
-                    Vec3::ZERO,
-                    Vec3::new(0.10, 0.07, 0.82),
-                    [0.72, 0.56, 0.26],
-                    [0.72, 0.56, 0.26],
-                    [0.0; 3],
-                    0.94,
-                    0.20,
-                    0.4,
-                    5,
-                    0.0,
+                    Vec3::new(bx, sy - 0.14, -2.76), Vec3::ZERO, Vec3::new(0.10, 0.07, 0.82),
+                    [0.72, 0.56, 0.26], [0.72, 0.56, 0.26], [0.0; 3], 0.94, 0.20, 0.4, 5, 0.0,
                 ));
             }
             for ex in [-4.58_f32, 4.58] {
                 self.boxes.push(InstanceRaw::new(
-                    Vec3::new(ex, sy + 0.36, SHELF_Z),
-                    Vec3::ZERO,
-                    Vec3::new(0.055, 0.72, 0.78),
-                    [0.14, 0.16, 0.20],
-                    [0.14, 0.16, 0.20],
-                    [0.0; 3],
-                    0.88,
-                    0.24,
-                    0.25,
-                    5,
-                    0.0,
+                    Vec3::new(ex, sy + 0.36, SHELF_Z), Vec3::ZERO, Vec3::new(0.055, 0.72, 0.78),
+                    [0.14, 0.16, 0.20], [0.14, 0.16, 0.20], [0.0; 3], 0.88, 0.24, 0.25, 5, 0.0,
                 ));
             }
             self.boxes.push(InstanceRaw::new(
-                Vec3::new(0.0, sy - 0.125, SHELF_Z + 0.38),
-                Vec3::ZERO,
-                Vec3::new(9.1, 0.024, 0.042),
-                [1.0, 0.90, 0.72],
-                [1.0, 0.90, 0.72],
-                [shelf_led, shelf_led * 0.78, shelf_led * 0.48],
-                0.05,
-                0.2,
-                0.0,
-                0,
-                0.0,
+                Vec3::new(0.0, sy - 0.125, SHELF_Z + 0.38), Vec3::ZERO, Vec3::new(9.1, 0.024, 0.042),
+                [1.0, 0.90, 0.72], [1.0, 0.90, 0.72], [shelf_led, shelf_led * 0.78, shelf_led * 0.48],
+                0.05, 0.2, 0.0, 0, 0.0,
             ));
         }
 
-        // 3. Thick Solid Desk Slab pushed flush against the acoustic wall
+        // 3. RIGHT WALL PHYSICAL LIGHT SWITCH (Controls global room light only!)
+        self.build_wall_light_switch(info.room_light_on, info.switch_hover);
+
+        // 4. Solid Desk Slab & Legs
         self.boxes.push(InstanceRaw::new(
-            Vec3::new(0.0, -0.18, -0.30),
-            Vec3::ZERO,
-            Vec3::new(12.2, 0.36, 5.95),
-            wood1,
-            wood2,
-            [0.0; 3],
-            0.08,
-            0.34,
-            0.62,
-            1,
-            0.0,
+            Vec3::new(0.0, -0.18, -0.30), Vec3::ZERO, Vec3::new(12.2, 0.36, 5.95),
+            wood1, wood2, [0.0; 3], 0.08, 0.34, 0.62, 1, 0.0,
         ));
         for (lx, lz) in [(-5.4, -2.8), (5.4, -2.8), (-5.4, 2.2), (5.4, 2.2)] {
             self.boxes.push(InstanceRaw::new(
-                Vec3::new(lx, -2.2, lz),
-                Vec3::ZERO,
-                Vec3::new(0.22, 4.0, 0.22),
-                [0.07, 0.08, 0.10],
-                [0.07, 0.08, 0.10],
-                [0.0; 3],
-                0.80,
-                0.34,
-                0.15,
-                5,
-                0.0,
+                Vec3::new(lx, -2.2, lz), Vec3::ZERO, Vec3::new(0.22, 4.0, 0.22),
+                [0.07, 0.08, 0.10], [0.07, 0.08, 0.10], [0.0; 3], 0.80, 0.34, 0.15, 5, 0.0,
             ));
         }
 
-        // 4. PROFESSIONAL SELF-HEALING ARCHITECT CUTTING MAT (美工垫板, mat_type = 2!)
+        // 5. Self-Healing Architect Cutting Mat (美工切割垫板)
         self.boxes.push(InstanceRaw::new(
-            Vec3::new(0.0, 0.017, 0.25),
-            Vec3::ZERO,
-            Vec3::new(8.8, 0.034, 4.25),
-            mat_col,
-            mat_ink,
-            [0.0; 3],
-            0.02,
-            0.80,
-            0.05,
-            2,
-            0.0,
+            Vec3::new(0.0, 0.017, 0.25), Vec3::ZERO, Vec3::new(8.8, 0.034, 4.25),
+            mat_col, mat_ink, [0.0; 3], 0.02, 0.80, 0.05, 2, 0.0,
         ));
 
-        // 5. PIXAR LUXO JR. ARTICULATED SPRING DESK LAMP (Left side)
-        let bulb_pos = self.build_pixar_luxo_lamp(info.lamp_on);
+        // 6. Steerable Pixar Luxo Jr. Lamp (Natural Light)
+        let (bulb_pos, aim_dir) = self.build_pixar_luxo_lamp(info.lamp_on, info.lamp_aim, info.lamp_hover);
 
-        // 6. Sculpted Glazed Ceramic Coffee Mug with Curved C-Handle
+        // 7. Ceramic Coffee Mug (Left foreground)
         let mx = -5.15;
         let mz = 1.15;
         self.mugs.push(InstanceRaw::new(
-            Vec3::new(mx, 0.36, mz),
-            Vec3::new(0.0, -0.42, 0.0),
-            Vec3::new(0.72, 0.72, 0.72),
-            [0.84, 0.80, 0.74],
-            [0.84, 0.80, 0.74],
-            [0.0; 3],
-            0.04,
-            0.18,
-            0.90,
-            0,
-            0.0,
+            Vec3::new(mx, 0.36, mz), Vec3::new(0.0, -0.42, 0.0), Vec3::new(0.72, 0.72, 0.72),
+            [0.84, 0.80, 0.74], [0.84, 0.80, 0.74], [0.0; 3], 0.04, 0.18, 0.90, 0, 0.0,
         ));
         self.cyls.push(InstanceRaw::new(
-            Vec3::new(mx, 0.56, mz),
-            Vec3::ZERO,
-            Vec3::new(0.54, 0.04, 0.54),
-            [0.07, 0.038, 0.018],
-            [0.07, 0.038, 0.018],
-            [0.0; 3],
-            0.15,
-            0.06,
-            0.98,
-            0,
-            0.0,
+            Vec3::new(mx, 0.56, mz), Vec3::ZERO, Vec3::new(0.54, 0.04, 0.54),
+            [0.07, 0.038, 0.018], [0.07, 0.038, 0.018], [0.0; 3], 0.15, 0.06, 0.98, 0, 0.0,
         ));
 
-        // 7. REAL SCULPTED ROUND MECHANICAL ANALOG DESK CLOCK (Right rear!)
-        self.build_analog_desk_clock();
+        // 8. POLAROID PHOTO FRAME (Just to the left of the Big-Digit Clock!)
+        self.build_polaroid_frame(wood1, wood2, info.polaroid_hover);
 
-        // 8. Metallic Desk Trash Can
+        // 9. BIG-DIGIT 3D LED DIGITAL DESK CLOCK
+        self.build_big_digit_led_clock(wood1, wood2);
+
+        // 10. OPEN-TOP WIRE-MESH METAL TRASH BIN (无盖金属网格笔筒废纸篓, mat_type = 8!)
         let tx = TRASH_POS.x;
         let tz = TRASH_POS.z;
-        let trash_col = if info.drag_over_trash {
-            [0.65, 0.14, 0.18]
+        let bin_col = if info.drag_over_trash {
+            [0.72, 0.18, 0.20]
         } else {
-            [0.12, 0.14, 0.18]
+            [0.14, 0.16, 0.19]
         };
-        let trash_em = if info.drag_over_trash {
-            [0.85, 0.12, 0.16]
+        let bin_em = if info.drag_over_trash {
+            [0.65, 0.10, 0.12]
         } else {
             [0.0; 3]
         };
-        self.cyls.push(InstanceRaw::new(
-            Vec3::new(tx, 0.44, tz),
+        self.mesh_bins.push(InstanceRaw::new(
+            Vec3::new(tx, 0.46, tz),
             Vec3::ZERO,
-            Vec3::new(0.88, 0.88, 0.88),
-            trash_col,
-            trash_col,
-            trash_em,
-            0.85,
+            Vec3::new(0.94, 0.92, 0.94),
+            bin_col,
+            bin_col,
+            bin_em,
+            0.88,
             0.28,
             0.25,
-            5,
-            0.0,
-        ));
-        self.cyls.push(InstanceRaw::new(
-            Vec3::new(tx, 0.89, tz),
-            Vec3::ZERO,
-            Vec3::new(0.94, 0.055, 0.94),
-            [0.62, 0.66, 0.74],
-            [0.62, 0.66, 0.74],
-            trash_em,
-            0.94,
-            0.18,
-            0.4,
-            5,
-            0.0,
-        ));
-        self.cyls.push(InstanceRaw::new(
-            Vec3::new(tx, 0.87, tz),
-            Vec3::ZERO,
-            Vec3::new(0.78, 0.05, 0.78),
-            [0.015, 0.02, 0.025],
-            [0.015, 0.02, 0.025],
-            [0.0; 3],
-            0.04,
-            0.95,
-            0.0,
-            0,
+            8, // Perforated diamond wire-mesh shader!
             0.0,
         ));
 
-        // 9. ALL FOLDERS ON WALL SHELVES & FILES ON CUTTING MAT
+        // 11. ALL FOLDERS ON WALL SHELVES & FILES ON CUTTING MAT
         let query = info.search_query.trim().to_lowercase();
         for (idx, item) in info.items.iter().enumerate() {
             let seed = (idx as f32 + 1.0) * 1.37;
@@ -1211,17 +1172,8 @@ impl DeskRenderer {
                     let front_z = z + BINDER_D * 0.5;
 
                     self.binders.push(InstanceRaw::new(
-                        Vec3::new(x, y + bh * 0.5, z),
-                        rot,
-                        Vec3::new(BINDER_W, bh, BINDER_D),
-                        c,
-                        c,
-                        em,
-                        0.06,
-                        0.54,
-                        0.18,
-                        6,
-                        seed,
+                        Vec3::new(x, y + bh * 0.5, z), rot, Vec3::new(BINDER_W, bh, BINDER_D),
+                        c, c, em, 0.06, 0.54, 0.18, 6, seed,
                     ));
                     let plate_col = if is_hover || is_sel || is_drop_folder || matches_search {
                         [0.98 * dim, 0.95 * dim, 0.87 * dim]
@@ -1236,31 +1188,17 @@ impl DeskRenderer {
                         [0.0; 3]
                     };
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + bh * 0.58, front_z - 0.008),
-                        rot,
+                        Vec3::new(x, y + bh * 0.58, front_z - 0.008), rot,
                         Vec3::new(BINDER_W * 0.66, bh * 0.62, 0.026),
-                        plate_col,
-                        plate_col,
-                        plate_em,
-                        0.02,
-                        0.72,
-                        0.06,
-                        0,
-                        seed,
+                        plate_col, plate_col, plate_em, 0.02, 0.72, 0.06, 0, seed,
                     ));
                     for band_y in [y + bh * 0.92, y + bh * 0.23] {
                         self.boxes.push(InstanceRaw::new(
-                            Vec3::new(x, band_y, front_z - 0.005),
-                            rot,
+                            Vec3::new(x, band_y, front_z - 0.005), rot,
                             Vec3::new(BINDER_W * 0.72, 0.020, 0.024),
                             [0.82 * dim, 0.66 * dim, 0.30 * dim],
                             [0.82 * dim, 0.66 * dim, 0.30 * dim],
-                            [0.0; 3],
-                            0.95,
-                            0.18,
-                            0.45,
-                            5,
-                            seed,
+                            [0.0; 3], 0.95, 0.18, 0.45, 5, seed,
                         ));
                     }
                     self.cyls.push(InstanceRaw::new(
@@ -1269,25 +1207,13 @@ impl DeskRenderer {
                         Vec3::new(0.13, 0.024, 0.13),
                         [0.80 * dim, 0.64 * dim, 0.28 * dim],
                         [0.80 * dim, 0.64 * dim, 0.28 * dim],
-                        [0.0; 3],
-                        0.95,
-                        0.18,
-                        0.4,
-                        5,
-                        seed,
+                        [0.0; 3], 0.95, 0.18, 0.4, 5, seed,
                     ));
                     self.cyls.push(InstanceRaw::new(
                         Vec3::new(x, y + 0.13, front_z + 0.002),
                         Vec3::new(std::f32::consts::FRAC_PI_2, 0.0, 0.0),
                         Vec3::new(0.08, 0.022, 0.08),
-                        [0.03, 0.03, 0.04],
-                        [0.03, 0.03, 0.04],
-                        [0.0; 3],
-                        0.1,
-                        0.9,
-                        0.0,
-                        0,
-                        seed,
+                        [0.03, 0.03, 0.04], [0.03, 0.03, 0.04], [0.0; 3], 0.1, 0.9, 0.0, 0, seed,
                     ));
                 }
                 FileKind::Doc => {
@@ -1295,210 +1221,97 @@ impl DeskRenderer {
                         Vec3::new(x + 0.03, y + 0.028, z + 0.02),
                         Vec3::new(rot.x, rot.y + 0.06, rot.z),
                         Vec3::new(0.96, 0.04, 1.24),
-                        [0.80 * dim, 0.78 * dim, 0.73 * dim],
-                        [0.80 * dim, 0.78 * dim, 0.73 * dim],
-                        [0.0; 3],
-                        0.02,
-                        0.85,
-                        0.0,
-                        0,
-                        seed,
+                        [0.80 * dim, 0.78 * dim, 0.73 * dim], [0.80 * dim, 0.78 * dim, 0.73 * dim],
+                        [0.0; 3], 0.02, 0.85, 0.0, 0, seed,
                     ));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.075, z),
-                        rot,
-                        Vec3::new(0.96, 0.048, 1.24),
-                        [0.94 * dim, 0.92 * dim, 0.87 * dim],
-                        [0.94 * dim, 0.92 * dim, 0.87 * dim],
-                        [boost * 0.35, boost * 0.35, boost * 0.30],
-                        0.02,
-                        0.76,
-                        0.05,
-                        3,
-                        seed,
+                        Vec3::new(x, y + 0.075, z), rot, Vec3::new(0.96, 0.048, 1.24),
+                        [0.94 * dim, 0.92 * dim, 0.87 * dim], [0.94 * dim, 0.92 * dim, 0.87 * dim],
+                        [boost * 0.35, boost * 0.35, boost * 0.30], 0.02, 0.76, 0.05, 3, seed,
                     ));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x - 0.24, y + 0.106, z - 0.47),
-                        rot,
-                        Vec3::new(0.32, 0.024, 0.075),
-                        [0.18 * dim, 0.76 * dim, 0.58 * dim],
-                        [0.18 * dim, 0.76 * dim, 0.58 * dim],
-                        [0.04, 0.20, 0.14],
-                        0.82,
-                        0.20,
-                        0.4,
-                        5,
-                        seed,
+                        Vec3::new(x - 0.24, y + 0.106, z - 0.47), rot, Vec3::new(0.32, 0.024, 0.075),
+                        [0.18 * dim, 0.76 * dim, 0.58 * dim], [0.18 * dim, 0.76 * dim, 0.58 * dim],
+                        [0.04, 0.20, 0.14], 0.82, 0.20, 0.4, 5, seed,
                     ));
                 }
                 FileKind::Code => {
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.10, z),
-                        rot,
-                        Vec3::new(1.12, 0.16, 0.72),
-                        [0.10 * dim, 0.13 * dim, 0.19 * dim],
-                        [0.10 * dim, 0.13 * dim, 0.19 * dim],
-                        [0.0, boost * 0.4, boost * 0.6],
-                        0.90,
-                        0.22,
-                        0.38,
-                        5,
-                        seed,
+                        Vec3::new(x, y + 0.10, z), rot, Vec3::new(1.12, 0.16, 0.72),
+                        [0.10 * dim, 0.13 * dim, 0.19 * dim], [0.10 * dim, 0.13 * dim, 0.19 * dim],
+                        [0.0, boost * 0.4, boost * 0.6], 0.90, 0.22, 0.38, 5, seed,
                     ));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x - 0.06, y + 0.19, z - 0.22),
-                        rot,
-                        Vec3::new(0.80, 0.026, 0.055),
-                        [0.20, 0.88, 1.0],
-                        [0.20, 0.88, 1.0],
-                        [0.35 * dim, 1.55 * dim, 2.05 * dim],
-                        0.1,
-                        0.2,
-                        0.0,
-                        0,
-                        seed,
+                        Vec3::new(x - 0.06, y + 0.19, z - 0.22), rot, Vec3::new(0.80, 0.026, 0.055),
+                        [0.20, 0.88, 1.0], [0.20, 0.88, 1.0], [0.35 * dim, 1.55 * dim, 2.05 * dim],
+                        0.1, 0.2, 0.0, 0, seed,
                     ));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x + 0.44, y + 0.10, z),
-                        rot,
-                        Vec3::new(0.15, 0.11, 0.45),
-                        [0.90 * dim, 0.70 * dim, 0.24 * dim],
-                        [0.90 * dim, 0.70 * dim, 0.24 * dim],
-                        [0.0; 3],
-                        0.96,
-                        0.14,
-                        0.35,
-                        5,
-                        seed,
+                        Vec3::new(x + 0.44, y + 0.10, z), rot, Vec3::new(0.15, 0.11, 0.45),
+                        [0.90 * dim, 0.70 * dim, 0.24 * dim], [0.90 * dim, 0.70 * dim, 0.24 * dim],
+                        [0.0; 3], 0.96, 0.14, 0.35, 5, seed,
                     ));
                 }
                 FileKind::Media => {
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.34, z - 0.20),
-                        Vec3::new(rot.x + 0.42, rot.y, rot.z),
+                        Vec3::new(x, y + 0.34, z - 0.20), Vec3::new(rot.x + 0.42, rot.y, rot.z),
                         Vec3::new(0.28, 0.68, 0.07),
-                        [0.14 * dim, 0.15 * dim, 0.18 * dim],
-                        [0.14 * dim, 0.15 * dim, 0.18 * dim],
-                        [0.0; 3],
-                        0.78,
-                        0.32,
-                        0.1,
-                        5,
-                        seed,
+                        [0.14 * dim, 0.15 * dim, 0.18 * dim], [0.14 * dim, 0.15 * dim, 0.18 * dim],
+                        [0.0; 3], 0.78, 0.32, 0.1, 5, seed,
                     ));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.46, z),
-                        Vec3::new(rot.x - 0.22, rot.y, rot.z),
+                        Vec3::new(x, y + 0.46, z), Vec3::new(rot.x - 0.22, rot.y, rot.z),
                         Vec3::new(1.18, 0.86, 0.09),
-                        [0.15 * dim, 0.16 * dim, 0.20 * dim],
-                        [0.15 * dim, 0.16 * dim, 0.20 * dim],
-                        [boost * 0.5, boost * 0.2, boost * 0.3],
-                        0.85,
-                        0.24,
-                        0.40,
-                        5,
-                        seed,
+                        [0.15 * dim, 0.16 * dim, 0.20 * dim], [0.15 * dim, 0.16 * dim, 0.20 * dim],
+                        [boost * 0.5, boost * 0.2, boost * 0.3], 0.85, 0.24, 0.40, 5, seed,
                     ));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.46, z + 0.04),
-                        Vec3::new(rot.x - 0.22, rot.y, rot.z),
+                        Vec3::new(x, y + 0.46, z + 0.04), Vec3::new(rot.x - 0.22, rot.y, rot.z),
                         Vec3::new(1.02, 0.72, 0.04),
-                        [dim, dim, dim],
-                        [dim, dim, dim],
-                        [0.14 * dim, 0.10 * dim, 0.16 * dim],
-                        0.08,
-                        0.10,
-                        0.98,
-                        4,
-                        seed,
+                        [dim, dim, dim], [dim, dim, dim], [0.14 * dim, 0.10 * dim, 0.16 * dim],
+                        0.08, 0.10, 0.98, 4, seed,
                     ));
                 }
                 FileKind::Model => {
                     self.cyls.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.07, z),
-                        rot,
-                        Vec3::new(0.84, 0.13, 0.84),
-                        [0.13 * dim, 0.15 * dim, 0.21 * dim],
-                        [0.13 * dim, 0.15 * dim, 0.21 * dim],
-                        [0.0; 3],
-                        0.90,
-                        0.20,
-                        0.35,
-                        5,
-                        seed,
+                        Vec3::new(x, y + 0.07, z), rot, Vec3::new(0.84, 0.13, 0.84),
+                        [0.13 * dim, 0.15 * dim, 0.21 * dim], [0.13 * dim, 0.15 * dim, 0.21 * dim],
+                        [0.0; 3], 0.90, 0.20, 0.35, 5, seed,
                     ));
                     self.cyls.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.44, z),
-                        Vec3::new(rot.x, rot.y + info.time * 0.6, rot.z),
+                        Vec3::new(x, y + 0.44, z), Vec3::new(rot.x, rot.y + info.time * 0.6, rot.z),
                         Vec3::new(0.58, 0.62, 0.58),
-                        [0.64 * dim, 0.40 * dim, 0.96 * dim],
-                        [0.64 * dim, 0.40 * dim, 0.96 * dim],
+                        [0.64 * dim, 0.40 * dim, 0.96 * dim], [0.64 * dim, 0.40 * dim, 0.96 * dim],
                         [(0.72 + boost) * dim, (0.30 + boost * 0.5) * dim, (1.35 + boost) * dim],
-                        0.35,
-                        0.08,
-                        0.98,
-                        0,
-                        seed,
+                        0.35, 0.08, 0.98, 0, seed,
                     ));
                     self.cyls.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.78, z),
-                        rot,
-                        Vec3::new(0.68, 0.08, 0.68),
-                        [0.18 * dim, 0.20 * dim, 0.26 * dim],
-                        [0.18 * dim, 0.20 * dim, 0.26 * dim],
-                        [0.0; 3],
-                        0.92,
-                        0.18,
-                        0.4,
-                        5,
-                        seed,
+                        Vec3::new(x, y + 0.78, z), rot, Vec3::new(0.68, 0.08, 0.68),
+                        [0.18 * dim, 0.20 * dim, 0.26 * dim], [0.18 * dim, 0.20 * dim, 0.26 * dim],
+                        [0.0; 3], 0.92, 0.18, 0.4, 5, seed,
                     ));
                 }
                 FileKind::Archive => {
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.32, z),
-                        rot,
-                        Vec3::new(0.88, 0.64, 0.88),
-                        [0.48 * dim, 0.35 * dim, 0.21 * dim],
-                        [0.48 * dim, 0.35 * dim, 0.21 * dim],
-                        [boost * 0.35, boost * 0.25, boost * 0.08],
-                        0.15,
-                        0.60,
-                        0.1,
-                        0,
-                        seed,
+                        Vec3::new(x, y + 0.32, z), rot, Vec3::new(0.88, 0.64, 0.88),
+                        [0.48 * dim, 0.35 * dim, 0.21 * dim], [0.48 * dim, 0.35 * dim, 0.21 * dim],
+                        [boost * 0.35, boost * 0.25, boost * 0.08], 0.15, 0.60, 0.1, 0, seed,
                     ));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.32, z),
-                        rot,
-                        Vec3::new(0.92, 0.11, 0.92),
-                        [0.16 * dim, 0.18 * dim, 0.22 * dim],
-                        [0.16 * dim, 0.18 * dim, 0.22 * dim],
-                        [0.0; 3],
-                        0.86,
-                        0.24,
-                        0.3,
-                        5,
-                        seed,
+                        Vec3::new(x, y + 0.32, z), rot, Vec3::new(0.92, 0.11, 0.92),
+                        [0.16 * dim, 0.18 * dim, 0.22 * dim], [0.16 * dim, 0.18 * dim, 0.22 * dim],
+                        [0.0; 3], 0.86, 0.24, 0.3, 5, seed,
                     ));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.65, z),
-                        rot,
-                        Vec3::new(0.22, 0.04, 0.90),
-                        [0.95 * dim, 0.72 * dim, 0.20 * dim],
-                        [0.95 * dim, 0.72 * dim, 0.20 * dim],
-                        [0.55 * dim, 0.36 * dim, 0.06 * dim],
-                        0.4,
-                        0.22,
-                        0.35,
-                        0,
-                        seed,
+                        Vec3::new(x, y + 0.65, z), rot, Vec3::new(0.22, 0.04, 0.90),
+                        [0.95 * dim, 0.72 * dim, 0.20 * dim], [0.95 * dim, 0.72 * dim, 0.20 * dim],
+                        [0.55 * dim, 0.36 * dim, 0.06 * dim], 0.4, 0.22, 0.35, 0, seed,
                     ));
                 }
             }
         }
 
-        bulb_pos
+        (bulb_pos, aim_dir)
     }
 
     pub fn render(
@@ -1510,21 +1323,19 @@ impl DeskRenderer {
         aspect: f32,
         info: &RenderStateInfo<'_>,
     ) {
-        let bulb_pos = self.build_scene_instances(info);
+        let (bulb_pos, aim_dir) = self.build_scene_instances(info);
         self.boxes.upload(queue);
         self.cyls.upload(queue);
         self.spheres.upload(queue);
         self.springs.upload(queue);
-        self.clock_cases.upload(queue);
+        self.mesh_bins.upload(queue);
         self.binders.upload(queue);
         self.mugs.upload(queue);
         self.luxo_shades.upload(queue);
 
-        let light_view = Mat4::look_at_rh(
-            Vec3::new(-4.2, 9.6, 5.4),
-            Vec3::new(0.0, 1.8, -1.2),
-            Vec3::Y,
-        );
+        // Shadow light shifts gently with the steerable Pixar lamp aim so shadows move realistically!
+        let shadow_eye = Vec3::new(-4.4 + info.lamp_aim.x * 0.22, 9.2, 4.8 + info.lamp_aim.z * 0.35);
+        let light_view = Mat4::look_at_rh(shadow_eye, Vec3::new(0.0, 1.6, -1.0), Vec3::Y);
         let light_proj = Mat4::orthographic_rh(-8.8, 8.8, -6.5, 6.8, 1.0, 26.0);
         let light_vp = light_proj * light_view;
 
@@ -1534,7 +1345,8 @@ impl DeskRenderer {
             view_proj: camera.view_proj(aspect).to_cols_array_2d(),
             light_view_proj: light_vp.to_cols_array_2d(),
             cam_pos: [eye.x, eye.y, eye.z, info.lamp_on],
-            lamp_pos: [bulb_pos.x, bulb_pos.y, bulb_pos.z, info.time],
+            lamp_pos: [bulb_pos.x, bulb_pos.y, bulb_pos.z, info.room_light_on],
+            lamp_dir: [aim_dir.x, aim_dir.y, aim_dir.z, info.time],
             bg_color: [bg[0], bg[1], bg[2], 1.0],
         };
         queue.write_buffer(&self.uniform_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -1561,7 +1373,7 @@ impl DeskRenderer {
             self.cyls.draw(&mut spass);
             self.spheres.draw(&mut spass);
             self.springs.draw(&mut spass);
-            self.clock_cases.draw(&mut spass);
+            self.mesh_bins.draw(&mut spass);
             self.binders.draw(&mut spass);
             self.mugs.draw(&mut spass);
             self.luxo_shades.draw(&mut spass);
@@ -1576,9 +1388,9 @@ impl DeskRenderer {
                     resolve_target: Some(&self.targets.hdr_resolve_view),
                     ops: wgpu::Operations {
                         load: wgpu::LoadOp::Clear(wgpu::Color {
-                            r: bg[0] as f64,
-                            g: bg[1] as f64,
-                            b: bg[2] as f64,
+                            r: (bg[0] * (0.18 + 0.82 * info.room_light_on)) as f64,
+                            g: (bg[1] * (0.18 + 0.82 * info.room_light_on)) as f64,
+                            b: (bg[2] * (0.18 + 0.82 * info.room_light_on)) as f64,
                             a: 1.0,
                         }),
                         store: wgpu::StoreOp::Discard,
@@ -1601,23 +1413,20 @@ impl DeskRenderer {
             self.cyls.draw(&mut rpass);
             self.spheres.draw(&mut rpass);
             self.springs.draw(&mut rpass);
-            self.clock_cases.draw(&mut rpass);
+            self.mesh_bins.draw(&mut rpass);
             self.binders.draw(&mut rpass);
             self.mugs.draw(&mut rpass);
             self.luxo_shades.draw(&mut rpass);
         }
 
-        // PASS 3: HALF-RES HDR BLOOM HORIZONTAL BLUR
+        // PASS 3..5: SEPARABLE HDR OPTICAL BLOOM + ACES COMPOSITE
         {
             let mut bpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom-h-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.targets.bloom_a_view,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -1627,18 +1436,13 @@ impl DeskRenderer {
             bpass.set_bind_group(0, &self.targets.bg_bloom_h, &[]);
             bpass.draw(0..3, 0..1);
         }
-
-        // PASS 4: HALF-RES HDR BLOOM VERTICAL BLUR
         {
             let mut bpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("bloom-v-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &self.targets.bloom_b_view,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -1648,18 +1452,13 @@ impl DeskRenderer {
             bpass.set_bind_group(0, &self.targets.bg_bloom_v, &[]);
             bpass.draw(0..3, 0..1);
         }
-
-        // PASS 5: FINAL COMPOSITE (HDR + Soft Optical Bloom + Lens Vignette + ACES -> sRGB Swapchain)
         {
             let mut cpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: Some("composite-pass"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: target_view,
                     resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                        store: wgpu::StoreOp::Store,
-                    },
+                    ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
                 })],
                 depth_stencil_attachment: None,
                 timestamp_writes: None,
@@ -1670,6 +1469,73 @@ impl DeskRenderer {
             cpass.draw(0..3, 0..1);
         }
     }
+}
+
+fn upload_polaroid_rgba(queue: &wgpu::Queue, tex: &wgpu::Texture, rgba: &[u8]) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(POLAROID_TEX_SIZE * 4),
+            rows_per_image: Some(POLAROID_TEX_SIZE),
+        },
+        wgpu::Extent3d {
+            width: POLAROID_TEX_SIZE,
+            height: POLAROID_TEX_SIZE,
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
+/// Generate a warm nostalgic golden-hour instant film default photo until the user picks their own!
+fn generate_default_polaroid_rgba(size: u32) -> Vec<u8> {
+    let mut data = vec![0u8; (size * size * 4) as usize];
+    for y in 0..size {
+        let v = 1.0 - (y as f32 / size as f32);
+        for x in 0..size {
+            let u = x as f32 / size as f32;
+            // Warm twilight sky gradient
+            let mut r = 0.96 * (1.0 - v) + 0.14 * v;
+            let mut g = 0.56 * (1.0 - v) + 0.24 * v;
+            let mut b = 0.36 * (1.0 - v) + 0.48 * v;
+
+            // Golden sun glow
+            let d_sun = ((u - 0.58).powi(2) + (v - 0.54).powi(2)).sqrt();
+            let sun = ((0.22 - d_sun) / 0.14).clamp(0.0, 1.0);
+            r += sun * 0.95;
+            g += sun * 0.78;
+            b += sun * 0.45;
+
+            // Distant misty mountain range & dark foreground hill
+            let m1 = 0.36 + 0.06 * (u * 5.2).sin() + 0.025 * (u * 13.0).cos();
+            let m2 = 0.23 + 0.045 * (u * 7.8 + 1.4).sin();
+            if v < m1 {
+                r *= 0.42;
+                g *= 0.38;
+                b *= 0.52;
+            }
+            if v < m2 {
+                r *= 0.32;
+                g *= 0.30;
+                b *= 0.36;
+            }
+
+            // Subtle Polaroid film edge vignette
+            let vig = (1.0 - ((u - 0.5).powi(2) + (v - 0.5).powi(2)) * 0.7).clamp(0.65, 1.0);
+            let idx = ((y * size + x) * 4) as usize;
+            data[idx] = (r.clamp(0.0, 1.0) * vig * 255.0) as u8;
+            data[idx + 1] = (g.clamp(0.0, 1.0) * vig * 255.0) as u8;
+            data[idx + 2] = (b.clamp(0.0, 1.0) * vig * 255.0) as u8;
+            data[idx + 3] = 255;
+        }
+    }
+    data
 }
 
 fn create_post_targets(
