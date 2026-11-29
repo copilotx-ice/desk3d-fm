@@ -72,6 +72,17 @@ struct GpuApp {
 
 impl GpuApp {
     fn new(window: Arc<Window>) -> Self {
+        // Configure system-level full-screen desktop frame BEFORE querying inner_size & creating Metal surface!
+        let desktop_mode = !std::env::args().any(|a| a == "--window");
+        if desktop_mode {
+            desktop_mode::configure_process_as_system_agent();
+            let _ = desktop_mode::set_desktop_embedded_mode(&window, true);
+        }
+        window.set_visible(true);
+        if desktop_mode {
+            let _ = desktop_mode::set_desktop_embedded_mode(&window, true);
+        }
+
         let size = window.inner_size();
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
         let surface = instance
@@ -134,13 +145,6 @@ impl GpuApp {
 
         let fs = FsEngine::new();
         let items = fs.scan_current(true).unwrap_or_default();
-        // System-level Desktop Layer by default! Pass --window only for normal window debugging.
-        let desktop_mode = !std::env::args().any(|a| a == "--window");
-        if desktop_mode {
-            desktop_mode::configure_process_as_system_agent();
-            let _ = desktop_mode::set_desktop_embedded_mode(&window, true);
-        }
-        window.set_visible(true);
 
         Self {
             window,
@@ -490,6 +494,12 @@ impl GpuApp {
     }
 
     fn update_and_render(&mut self) {
+        // Keep Metal swapchain & HDR targets strictly locked to actual full-screen physical pixels
+        let cur_sz = self.window.inner_size();
+        if cur_sz.width > 0 && cur_sz.height > 0 && (cur_sz.width != self.config.width || cur_sz.height != self.config.height) {
+            self.resize(cur_sz);
+        }
+
         let now = Instant::now();
         let dt = now.duration_since(self.last_frame).as_secs_f32().clamp(0.001, 0.05);
         self.last_frame = now;

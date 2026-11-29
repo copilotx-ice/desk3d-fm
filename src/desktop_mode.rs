@@ -2,24 +2,61 @@ use winit::dpi::LogicalSize;
 use winit::window::Window;
 
 #[cfg(target_os = "macos")]
-use winit::dpi::{PhysicalPosition, PhysicalSize};
-
-#[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
     fn CGWindowLevelForKey(key: i32) -> i32;
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+struct NSPoint {
+    x: f64,
+    y: f64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+struct NSSize {
+    width: f64,
+    height: f64,
+}
+
+#[cfg(target_os = "macos")]
+#[repr(C)]
+#[derive(Copy, Clone, Debug)]
+struct NSRect {
+    origin: NSPoint,
+    size: NSSize,
+}
+
+#[cfg(target_os = "macos")]
+unsafe impl objc2::encode::Encode for NSPoint {
+    const ENCODING: objc2::encode::Encoding =
+        objc2::encode::Encoding::Struct("CGPoint", &[f64::ENCODING, f64::ENCODING]);
+}
+#[cfg(target_os = "macos")]
+unsafe impl objc2::encode::Encode for NSSize {
+    const ENCODING: objc2::encode::Encoding =
+        objc2::encode::Encoding::Struct("CGSize", &[f64::ENCODING, f64::ENCODING]);
+}
+#[cfg(target_os = "macos")]
+unsafe impl objc2::encode::Encode for NSRect {
+    const ENCODING: objc2::encode::Encoding =
+        objc2::encode::Encoding::Struct("CGRect", &[NSPoint::ENCODING, NSSize::ENCODING]);
 }
 
 /// Hide Dock icon & Cmd+Tab entry on macOS so DESK-3D behaves as a true system-level desktop layer.
 pub fn configure_process_as_system_agent() {
     #[cfg(target_os = "macos")]
     unsafe {
-        use objc2::runtime::{AnyClass, AnyObject};
         use objc2::msg_send;
+        use objc2::runtime::{AnyClass, AnyObject};
         if let Some(cls) = AnyClass::get(c"NSApplication") {
             let app: *mut AnyObject = msg_send![cls, sharedApplication];
             if !app.is_null() {
-                // NSApplicationActivationPolicyAccessory = 1 (No Dock icon, no Cmd+Tab, no app menu takeover)
+                // NSApplicationActivationPolicyAccessory = 1 (No Dock icon, no Cmd+Tab)
                 let policy: isize = 1;
                 let _: bool = msg_send![app, setActivationPolicy: policy];
             }
@@ -27,16 +64,12 @@ pub fn configure_process_as_system_agent() {
     }
 }
 
-/// Mount or detach the 3D Study Desk on the OS System Desktop layer:
-/// - macOS: Borderless full-screen NSWindow at kCGDesktopIconWindowLevel + 1,
-///          pinned across all Spaces, stationary, ignored by Exposé/Cmd+Tab.
-/// - Windows: Borderless full-screen HWND with WS_EX_TOOLWINDOW (no taskbar / Alt+Tab)
-///            pinned at HWND_BOTTOM strictly below normal application windows.
+/// Mount or detach the 3D Study Desk on the OS System Desktop layer covering 100% of the screen.
 pub fn set_desktop_embedded_mode(window: &Window, enabled: bool) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
         use objc2::msg_send;
-        use objc2::runtime::AnyObject;
+        use objc2::runtime::{AnyClass, AnyObject};
         use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
         let handle = window
@@ -60,34 +93,45 @@ pub fn set_desktop_embedded_mode(window: &Window, enabled: bool) -> Result<(), S
                 // CanJoinAllSpaces (1<<0) | Stationary (1<<4) | IgnoresCycle (1<<6)
                 let behavior: usize = (1 << 0) | (1 << 4) | (1 << 6);
 
+                // Fetch exact full monitor frame from NSScreen (includes area behind Menu Bar & Dock!)
+                let mut screen: *mut AnyObject = msg_send![ns_window, screen];
+                if screen.is_null() {
+                    if let Some(scr_cls) = AnyClass::get(c"NSScreen") {
+                        screen = msg_send![scr_cls, mainScreen];
+                    }
+                }
+
+                window.set_decorations(false);
+                // NSWindowStyleMaskBorderless = 0
+                let borderless: usize = 0;
+                let _: () = msg_send![ns_window, setStyleMask: borderless];
                 let _: () = msg_send![ns_window, setLevel: desktop_level];
                 let _: () = msg_send![ns_window, setCollectionBehavior: behavior];
                 let _: () = msg_send![ns_window, setHasShadow: false];
                 let _: () = msg_send![ns_window, setMovable: false];
 
-                window.set_decorations(false);
-                if let Some(mon) = window.primary_monitor().or_else(|| window.current_monitor()) {
-                    let pos = mon.position();
-                    let sz = mon.size();
-                    window.set_outer_position(PhysicalPosition::new(pos.x, pos.y));
-                    let _ = window.request_inner_size(PhysicalSize::new(sz.width, sz.height));
+                if !screen.is_null() {
+                    let frame: NSRect = msg_send![screen, frame];
+                    let _: () = msg_send![ns_window, setFrame: frame, display: true];
+                    let _ = window.request_inner_size(LogicalSize::new(frame.size.width, frame.size.height));
                 }
             } else {
+                // Titled (1) | Closable (2) | Miniaturizable (4) | Resizable (8) = 15
+                let normal_mask: usize = 1 | 2 | 4 | 8;
                 let normal_level: isize = 0;
                 let normal_behavior: usize = 0;
                 let _: () = msg_send![ns_window, setLevel: normal_level];
                 let _: () = msg_send![ns_window, setCollectionBehavior: normal_behavior];
+                let _: () = msg_send![ns_window, setStyleMask: normal_mask];
                 let _: () = msg_send![ns_window, setHasShadow: true];
                 let _: () = msg_send![ns_window, setMovable: true];
-
                 window.set_decorations(true);
-                let _ = window.request_inner_size(LogicalSize::new(1360.0, 860.0));
-                if let Some(mon) = window.current_monitor().or_else(|| window.primary_monitor()) {
-                    let sf = window.scale_factor();
-                    let cx = mon.position().x + ((mon.size().width as f64 - 1360.0 * sf) * 0.5) as i32;
-                    let cy = mon.position().y + ((mon.size().height as f64 - 860.0 * sf) * 0.5) as i32;
-                    window.set_outer_position(PhysicalPosition::new(cx.max(20), cy.max(40)));
-                }
+
+                let frame = NSRect {
+                    origin: NSPoint { x: 120.0, y: 100.0 },
+                    size: NSSize { width: 1360.0, height: 860.0 },
+                };
+                let _: () = msg_send![ns_window, setFrame: frame, display: true];
             }
         }
         Ok(())
@@ -114,7 +158,6 @@ pub fn set_desktop_embedded_mode(window: &Window, enabled: bool) -> Result<(), S
         unsafe {
             let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
             if enabled {
-                // Remove from Taskbar & Alt+Tab, mount borderless full-screen on Desktop layer (HWND_BOTTOM)
                 let new_ex = (ex | WS_EX_TOOLWINDOW as isize) & !(WS_EX_APPWINDOW as isize);
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_ex);
                 window.set_decorations(false);
