@@ -208,7 +208,7 @@ fn deterministic_folder_color(name: &str) -> [f32; 3] {
     PALETTE[hash % PALETTE.len()]
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Default, Clone, Serialize, Deserialize)]
 pub struct LayoutStore {
     dirs: HashMap<String, HashMap<String, SavedPlacement>>,
 }

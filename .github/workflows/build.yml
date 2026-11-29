@@ -100,6 +100,7 @@ jobs:
           </dict>
           </plist>
           EOF
+          codesign --force --deep --sign - dist/pkg/DESK-3D.app || true
           cp scripts/install_macos.command dist/pkg/安装为系统桌面.command
           cp scripts/uninstall_macos.command dist/pkg/卸载恢复原桌面.command
           chmod +x dist/pkg/*.command

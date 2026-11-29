@@ -8,6 +8,7 @@ mod renderer;
 mod ui;
 
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -50,6 +51,7 @@ struct GpuApp {
 
     fs: FsEngine,
     items: Vec<DeskItem>,
+    pending_scan: Option<Receiver<Result<Vec<DeskItem>, String>>>,
     camera: StudioCamera,
     material: DeskMaterial,
     lamp_on: f32,
@@ -142,9 +144,7 @@ impl GpuApp {
         let egui_renderer = egui_wgpu::Renderer::new(&device, surface_format, None, 1, false);
 
         let fs = FsEngine::new();
-        let items = fs.scan_current(true).unwrap_or_default();
-
-        Self {
+        let mut app = Self {
             window,
             surface,
             device,
@@ -155,7 +155,8 @@ impl GpuApp {
             egui_state,
             egui_renderer,
             fs,
-            items,
+            items: Vec::new(),
+            pending_scan: None,
             camera: StudioCamera::new(),
             material: DeskMaterial::Walnut,
             lamp_on: 1.0,
@@ -173,7 +174,10 @@ impl GpuApp {
             toast: None,
             start_time: Instant::now(),
             last_frame: Instant::now(),
-        }
+        };
+        // Trigger non-blocking background directory scan so macOS TCC permission prompt never freezes GPU init!
+        app.reload_dir(true);
+        app
     }
 
     fn logical_size(&self) -> Vec2 {
@@ -189,15 +193,22 @@ impl GpuApp {
     }
 
     fn reload_dir(&mut self, drop_anim: bool) {
-        match self.fs.scan_current(drop_anim) {
-            Ok(list) => {
-                self.items = list;
-                self.selected_id = None;
-                self.hovered_id = None;
-                self.drag_obj = None;
-            }
-            Err(err) => self.show_toast(err),
-        }
+        self.selected_id = None;
+        self.hovered_id = None;
+        self.drag_obj = None;
+        let dir = self.fs.current_dir.clone();
+        let show_hidden = self.fs.show_hidden;
+        let layouts = self.fs.layouts.clone();
+        let (tx, rx) = mpsc::channel();
+        self.pending_scan = Some(rx);
+        std::thread::spawn(move || {
+            let tmp = FsEngine {
+                current_dir: dir,
+                show_hidden,
+                layouts,
+            };
+            let _ = tx.send(tmp.scan_current(drop_anim));
+        });
     }
 
     fn navigate_to(&mut self, dir: PathBuf) {
@@ -506,6 +517,17 @@ impl GpuApp {
         let cur_sz = self.window.inner_size();
         if cur_sz.width > 0 && cur_sz.height > 0 && (cur_sz.width != self.config.width || cur_sz.height != self.config.height) {
             self.resize(cur_sz);
+        }
+
+        // Poll completed background directory scan without blocking UI/GPU
+        if let Some(rx) = &self.pending_scan {
+            if let Ok(res) = rx.try_recv() {
+                self.pending_scan = None;
+                match res {
+                    Ok(list) => self.items = list,
+                    Err(err) => self.show_toast(err),
+                }
+            }
         }
 
         let now = Instant::now();

@@ -18,6 +18,7 @@ pkill -f "DESK-3D.app/Contents/MacOS/desk3d-fm" 2>/dev/null || true
 rm -rf "$APP_DST"
 cp -R "$APP_SRC" "$APP_DST"
 xattr -dr com.apple.quarantine "$APP_DST" 2>/dev/null || true
+codesign --force --deep --sign - "$APP_DST" 2>/dev/null || true
 
 mkdir -p "$HOME/Library/LaunchAgents"
 cat > "$PLIST" << 'EOF'
