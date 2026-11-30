@@ -1,6 +1,6 @@
 [package]
 name = "desk3d-fm"
-version = "0.3.1"
+version = "0.3.3"
 edition = "2021"
 description = "DESK // OS 3D — Cross-platform Rust + wgpu System-Level 3D Study Desk Desktop"
 
