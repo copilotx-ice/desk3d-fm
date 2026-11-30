@@ -18,6 +18,8 @@ pub const BINDER_W: f32 = 0.58;
 pub const BINDER_H: f32 = 1.14;
 pub const BINDER_D: f32 = 0.86;
 pub const BINDER_STEP_X: f32 = 0.72;
+/// Desk file props (papers, cards, frames) are a quarter of the original size.
+pub const FILE_ICON_SCALE: f32 = 0.25;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileKind {
@@ -167,28 +169,18 @@ impl DeskItem {
                 Vec3::new(self.x - BINDER_W * 0.54, y0, self.z - BINDER_D * 0.5),
                 Vec3::new(self.x + BINDER_W * 0.54, y0 + BINDER_H, self.z + BINDER_D * 0.52),
             ),
-            FileKind::Doc => (
-                Vec3::new(self.x - 0.56, y0, self.z - 0.68),
-                Vec3::new(self.x + 0.56, y0 + 0.22, self.z + 0.68),
-            ),
-            FileKind::Code => (
-                Vec3::new(self.x - 0.62, y0, self.z - 0.44),
-                Vec3::new(self.x + 0.62, y0 + 0.28, self.z + 0.44),
-            ),
-            FileKind::Media => (
-                Vec3::new(self.x - 0.64, y0, self.z - 0.42),
-                Vec3::new(self.x + 0.64, y0 + 0.96, self.z + 0.26),
-            ),
-            FileKind::Model => (
-                Vec3::new(self.x - 0.48, y0, self.z - 0.48),
-                Vec3::new(self.x + 0.48, y0 + 0.92, self.z + 0.48),
-            ),
-            FileKind::Archive => (
-                Vec3::new(self.x - 0.52, y0, self.z - 0.52),
-                Vec3::new(self.x + 0.52, y0 + 0.76, self.z + 0.52),
-            ),
+            FileKind::Doc => scale_file_aabb(self.x, y0, self.z, Vec3::new(-0.56, 0.0, -0.68), Vec3::new(0.56, 0.22, 0.68)),
+            FileKind::Code => scale_file_aabb(self.x, y0, self.z, Vec3::new(-0.62, 0.0, -0.44), Vec3::new(0.62, 0.28, 0.44)),
+            FileKind::Media => scale_file_aabb(self.x, y0, self.z, Vec3::new(-0.64, 0.0, -0.42), Vec3::new(0.64, 0.96, 0.26)),
+            FileKind::Model => scale_file_aabb(self.x, y0, self.z, Vec3::new(-0.48, 0.0, -0.48), Vec3::new(0.48, 0.92, 0.48)),
+            FileKind::Archive => scale_file_aabb(self.x, y0, self.z, Vec3::new(-0.52, 0.0, -0.52), Vec3::new(0.52, 0.76, 0.52)),
         }
     }
+}
+
+fn scale_file_aabb(x: f32, y0: f32, z: f32, min: Vec3, max: Vec3) -> (Vec3, Vec3) {
+    let c = Vec3::new(x, y0, z);
+    (c + min * FILE_ICON_SCALE, c + max * FILE_ICON_SCALE)
 }
 
 pub fn format_bytes(b: u64) -> String {
@@ -453,7 +445,7 @@ impl FsEngine {
                 shelf_tier: None,
                 base_y: MAT_TOP_Y,
                 x,
-                y: if drop_anim { 0.45 } else { 0.0 },
+                y: if drop_anim { 0.45 * FILE_ICON_SCALE } else { 0.0 },
                 z,
                 tx: x,
                 ty: 0.0,

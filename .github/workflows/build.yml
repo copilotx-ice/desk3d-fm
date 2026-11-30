@@ -84,9 +84,9 @@ jobs:
             <key>CFBundleIdentifier</key>
             <string>com.leeice1989.desk3d-fm</string>
             <key>CFBundleVersion</key>
-            <string>0.3.0</string>
+            <string>0.3.1</string>
             <key>CFBundleShortVersionString</key>
-            <string>0.3.0</string>
+            <string>0.3.1</string>
             <key>CFBundleExecutable</key>
             <string>desk3d-fm</string>
             <key>CFBundlePackageType</key>

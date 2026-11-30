@@ -23,7 +23,7 @@ use winit::window::{CursorIcon, Window, WindowId};
 use crate::camera::{ray_aabb, StudioCamera, MAT_TOP_Y};
 use crate::fs_engine::{
     folder_slot_from_x, folder_slot_x, nearest_shelf_tier, tidy_items, DeskItem, FileKind, FsEngine,
-    BINDER_STEP_X, FOLDERS_PER_SHELF, SHELF_Y, SHELF_Z,
+    BINDER_STEP_X, FILE_ICON_SCALE, FOLDERS_PER_SHELF, SHELF_Y, SHELF_Z,
 };
 use crate::renderer::{
     DeskMaterial, DeskRenderer, RenderStateInfo, LAMP_BASE_POS, LAMP_WRIST_POS, POLAROID_POS,
@@ -847,7 +847,7 @@ impl GpuApp {
                         item.tilt_x = ((nz - d.last_z) * 0.85).clamp(-0.28, 0.28);
                         item.tx = nx;
                         item.tz = nz;
-                        item.ty = 0.42;
+                        item.ty = 0.42 * FILE_ICON_SCALE;
                     }
                     d.last_x = nx;
                     d.last_z = nz;
@@ -1160,8 +1160,8 @@ impl GpuApp {
                 item.z += (target_z - item.z) * (1.0 - (-14.0 * dt).exp());
                 item.y += (0.0 - item.y) * (1.0 - (-14.0 * dt).exp());
             } else {
-                let hover_lift: f32 = if !is_drag && is_hover { 0.06 } else { 0.0 };
-                let sel_lift: f32 = if !is_drag && is_sel { 0.10 } else { 0.0 };
+                let hover_lift: f32 = if !is_drag && is_hover { 0.06 * FILE_ICON_SCALE } else { 0.0 };
+                let sel_lift: f32 = if !is_drag && is_sel { 0.10 * FILE_ICON_SCALE } else { 0.0 };
                 // Track the pointer directly while held; easing here made dragged
                 // desktop items visibly trail behind the cursor on busy GPUs.
                 if is_drag {

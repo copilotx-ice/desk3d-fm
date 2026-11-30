@@ -5,7 +5,7 @@ use egui::{Align2, Color32, CornerRadius, FontData, FontDefinitions, FontFamily,
 use glam::{Vec2 as GVec2, Vec3};
 
 use crate::camera::{CameraPreset, StudioCamera, MAT_TOP_Y};
-use crate::fs_engine::{DeskItem, FileKind, BINDER_D, BINDER_H};
+use crate::fs_engine::{DeskItem, FileKind, BINDER_D, BINDER_H, FILE_ICON_SCALE};
 use crate::renderer::{DeskMaterial, LAMP_WRIST_POS, POLAROID_POS, WALL_SWITCH_POS};
 
 pub enum UiAction {
@@ -196,7 +196,7 @@ pub fn draw_hud(
             FileKind::Media | FileKind::Model => 1.02,
             FileKind::Archive => 0.82,
             _ => 0.36,
-        };
+        } * FILE_ICON_SCALE;
         let world_pt = Vec3::new(item.x, MAT_TOP_Y + item.y + lift_h, item.z);
         let Some((pos, _)) = camera.project_to_screen(world_pt, logical_size) else {
             continue;

@@ -6,7 +6,9 @@ use glam::{Mat4, Quat, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::camera::StudioCamera;
-use crate::fs_engine::{DeskItem, FileKind, BINDER_D, BINDER_H, BINDER_W, SHELF_Y, SHELF_Z};
+use crate::fs_engine::{
+    DeskItem, FileKind, BINDER_D, BINDER_H, BINDER_W, FILE_ICON_SCALE, SHELF_Y, SHELF_Z,
+};
 use crate::mesh::{
     make_beveled_box, make_ceramic_mug, make_curved_binder, make_cylinder, make_luxo_shade,
     make_mesh_bin, make_sphere, make_spring_coil, make_unit_quad, MeshData, Vertex,
@@ -1117,9 +1119,16 @@ impl DeskRenderer {
             };
 
             let x = item.x;
-            let y = item.base_y + item.y + if matches_search && item.kind != FileKind::Dir { 0.16 } else { 0.0 };
+            let y = item.base_y
+                + item.y
+                + if matches_search && item.kind != FileKind::Dir {
+                    0.16 * FILE_ICON_SCALE
+                } else {
+                    0.0
+                };
             let z = item.z;
             let rot = Vec3::new(item.tilt_x, item.rot, item.tilt_z);
+            let anchor = Vec3::new(x, y, z);
 
             match item.kind {
                 FileKind::Dir => {
@@ -1179,54 +1188,58 @@ impl DeskRenderer {
                     ));
                 }
                 FileKind::Doc => {
+                    let (p, s) = file_icon(anchor, Vec3::new(x + 0.03, y + 0.028, z + 0.02), Vec3::new(0.96, 0.04, 1.24));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x + 0.03, y + 0.028, z + 0.02),
-                        Vec3::new(rot.x, rot.y + 0.06, rot.z),
-                        Vec3::new(0.96, 0.04, 1.24),
+                        p, Vec3::new(rot.x, rot.y + 0.06, rot.z), s,
                         [0.80 * dim, 0.78 * dim, 0.73 * dim], [0.80 * dim, 0.78 * dim, 0.73 * dim],
                         [0.0; 3], 0.02, 0.85, 0.0, 0, seed,
                     ));
+                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.075, z), Vec3::new(0.96, 0.048, 1.24));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.075, z), rot, Vec3::new(0.96, 0.048, 1.24),
+                        p, rot, s,
                         [0.94 * dim, 0.92 * dim, 0.87 * dim], [0.94 * dim, 0.92 * dim, 0.87 * dim],
                         [boost * 0.35, boost * 0.35, boost * 0.30], 0.02, 0.76, 0.05, 3, seed,
                     ));
+                    let (p, s) = file_icon(anchor, Vec3::new(x - 0.24, y + 0.106, z - 0.47), Vec3::new(0.32, 0.024, 0.075));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x - 0.24, y + 0.106, z - 0.47), rot, Vec3::new(0.32, 0.024, 0.075),
+                        p, rot, s,
                         [0.18 * dim, 0.76 * dim, 0.58 * dim], [0.18 * dim, 0.76 * dim, 0.58 * dim],
                         [0.04, 0.20, 0.14], 0.82, 0.20, 0.4, 5, seed,
                     ));
                 }
                 FileKind::Code => {
+                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.10, z), Vec3::new(1.12, 0.16, 0.72));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.10, z), rot, Vec3::new(1.12, 0.16, 0.72),
+                        p, rot, s,
                         [0.10 * dim, 0.13 * dim, 0.19 * dim], [0.10 * dim, 0.13 * dim, 0.19 * dim],
                         [0.0, boost * 0.4, boost * 0.6], 0.90, 0.22, 0.38, 5, seed,
                     ));
+                    let (p, s) = file_icon(anchor, Vec3::new(x - 0.06, y + 0.19, z - 0.22), Vec3::new(0.80, 0.026, 0.055));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x - 0.06, y + 0.19, z - 0.22), rot, Vec3::new(0.80, 0.026, 0.055),
+                        p, rot, s,
                         [0.20, 0.88, 1.0], [0.20, 0.88, 1.0], [0.35 * dim, 1.55 * dim, 2.05 * dim],
                         0.1, 0.2, 0.0, 0, seed,
                     ));
+                    let (p, s) = file_icon(anchor, Vec3::new(x + 0.44, y + 0.10, z), Vec3::new(0.15, 0.11, 0.45));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x + 0.44, y + 0.10, z), rot, Vec3::new(0.15, 0.11, 0.45),
+                        p, rot, s,
                         [0.90 * dim, 0.70 * dim, 0.24 * dim], [0.90 * dim, 0.70 * dim, 0.24 * dim],
                         [0.0; 3], 0.96, 0.14, 0.35, 5, seed,
                     ));
                 }
                 FileKind::Media => {
+                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.34, z - 0.20), Vec3::new(0.28, 0.68, 0.07));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.34, z - 0.20), Vec3::new(rot.x + 0.42, rot.y, rot.z),
-                        Vec3::new(0.28, 0.68, 0.07),
+                        p, Vec3::new(rot.x + 0.42, rot.y, rot.z), s,
                         [0.14 * dim, 0.15 * dim, 0.18 * dim], [0.14 * dim, 0.15 * dim, 0.18 * dim],
                         [0.0; 3], 0.78, 0.32, 0.1, 5, seed,
                     ));
                     let qf = Quat::from_euler(glam::EulerRot::YXZ, rot.y, rot.x - 0.22, rot.z);
-                    let frame_c = Vec3::new(x, y + 0.46, z);
+                    let (frame_c, frame_s) = file_icon(anchor, Vec3::new(x, y + 0.46, z), Vec3::new(1.18, 0.86, 0.08));
                     self.panels.push(InstanceRaw::from_quat(
                         frame_c,
                         qf,
-                        Vec3::new(1.18, 0.86, 0.08),
+                        frame_s,
                         [0.15 * dim, 0.16 * dim, 0.20 * dim],
                         [0.15 * dim, 0.16 * dim, 0.20 * dim],
                         [boost * 0.5, boost * 0.2, boost * 0.3],
@@ -1236,11 +1249,11 @@ impl DeskRenderer {
                         5,
                         seed,
                     ));
-                    // Flat print, slightly in front of the frame, so the opening is one MSAA edge.
+                    let (_, print_s) = file_icon(anchor, frame_c, Vec3::new(1.02, 0.72, 1.0));
                     self.quads.push(InstanceRaw::from_quat(
-                        frame_c + qf * Vec3::new(0.0, 0.0, 0.046),
+                        frame_c + qf * Vec3::new(0.0, 0.0, frame_s.z * 0.5 + 0.004),
                         qf,
-                        Vec3::new(1.02, 0.72, 1.0),
+                        print_s,
                         [dim, dim, dim],
                         [0.10 * dim, 0.11 * dim, 0.14 * dim],
                         [0.14 * dim, 0.10 * dim, 0.16 * dim],
@@ -1252,37 +1265,42 @@ impl DeskRenderer {
                     ));
                 }
                 FileKind::Model => {
+                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.07, z), Vec3::new(0.84, 0.13, 0.84));
                     self.cyls.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.07, z), rot, Vec3::new(0.84, 0.13, 0.84),
+                        p, rot, s,
                         [0.13 * dim, 0.15 * dim, 0.21 * dim], [0.13 * dim, 0.15 * dim, 0.21 * dim],
                         [0.0; 3], 0.90, 0.20, 0.35, 5, seed,
                     ));
+                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.44, z), Vec3::new(0.58, 0.62, 0.58));
                     self.cyls.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.44, z), Vec3::new(rot.x, rot.y + info.time * 0.6, rot.z),
-                        Vec3::new(0.58, 0.62, 0.58),
+                        p, Vec3::new(rot.x, rot.y + info.time * 0.6, rot.z), s,
                         [0.64 * dim, 0.40 * dim, 0.96 * dim], [0.64 * dim, 0.40 * dim, 0.96 * dim],
                         [(0.72 + boost) * dim, (0.30 + boost * 0.5) * dim, (1.35 + boost) * dim],
                         0.35, 0.08, 0.98, 0, seed,
                     ));
+                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.78, z), Vec3::new(0.68, 0.08, 0.68));
                     self.cyls.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.78, z), rot, Vec3::new(0.68, 0.08, 0.68),
+                        p, rot, s,
                         [0.18 * dim, 0.20 * dim, 0.26 * dim], [0.18 * dim, 0.20 * dim, 0.26 * dim],
                         [0.0; 3], 0.92, 0.18, 0.4, 5, seed,
                     ));
                 }
                 FileKind::Archive => {
+                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.32, z), Vec3::new(0.88, 0.64, 0.88));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.32, z), rot, Vec3::new(0.88, 0.64, 0.88),
+                        p, rot, s,
                         [0.48 * dim, 0.35 * dim, 0.21 * dim], [0.48 * dim, 0.35 * dim, 0.21 * dim],
                         [boost * 0.35, boost * 0.25, boost * 0.08], 0.15, 0.60, 0.1, 0, seed,
                     ));
+                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.32, z), Vec3::new(0.92, 0.11, 0.92));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.32, z), rot, Vec3::new(0.92, 0.11, 0.92),
+                        p, rot, s,
                         [0.16 * dim, 0.18 * dim, 0.22 * dim], [0.16 * dim, 0.18 * dim, 0.22 * dim],
                         [0.0; 3], 0.86, 0.24, 0.3, 5, seed,
                     ));
+                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.65, z), Vec3::new(0.22, 0.04, 0.90));
                     self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.65, z), rot, Vec3::new(0.22, 0.04, 0.90),
+                        p, rot, s,
                         [0.95 * dim, 0.72 * dim, 0.20 * dim], [0.95 * dim, 0.72 * dim, 0.20 * dim],
                         [0.55 * dim, 0.36 * dim, 0.06 * dim], 0.4, 0.22, 0.35, 0, seed,
                     ));
@@ -1454,6 +1472,14 @@ impl DeskRenderer {
             cpass.draw(0..3, 0..1);
         }
     }
+}
+
+/// Shrink a desk-file prop around its item anchor so the pieces stay assembled.
+fn file_icon(anchor: Vec3, pos: Vec3, scale: Vec3) -> (Vec3, Vec3) {
+    (
+        anchor + (pos - anchor) * FILE_ICON_SCALE,
+        scale * FILE_ICON_SCALE,
+    )
 }
 
 fn upload_polaroid_rgba(queue: &wgpu::Queue, tex: &wgpu::Texture, rgba: &[u8]) {
