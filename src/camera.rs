@@ -128,6 +128,19 @@ impl StudioCamera {
         }
         Some(ro + rd * t)
     }
+
+    /// Intersect the cursor ray with a vertical plane of constant Z (shelf row).
+    pub fn screen_to_z_plane(&self, screen_pos: Vec2, logical_size: Vec2, plane_z: f32) -> Option<Vec3> {
+        let (ro, rd) = self.screen_ray(screen_pos, logical_size);
+        if rd.z.abs() < 1e-5 {
+            return None;
+        }
+        let t = (plane_z - ro.z) / rd.z;
+        if t <= 0.0 {
+            return None;
+        }
+        Some(ro + rd * t)
+    }
 }
 
 /// Exact 3D Ray-AABB intersection (returns nearest hit distance t > 0).

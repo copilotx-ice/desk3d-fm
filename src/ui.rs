@@ -6,7 +6,7 @@ use glam::{Vec2 as GVec2, Vec3};
 
 use crate::camera::{CameraPreset, StudioCamera, MAT_TOP_Y};
 use crate::fs_engine::{DeskItem, FileKind, BINDER_D, BINDER_H};
-use crate::renderer::{DeskMaterial, LAMP_WRIST_POS, POLAROID_POS, TRASH_POS, WALL_SWITCH_POS};
+use crate::renderer::{DeskMaterial, LAMP_WRIST_POS, POLAROID_POS, WALL_SWITCH_POS};
 
 pub enum UiAction {
     Navigate(PathBuf),
@@ -86,7 +86,7 @@ pub fn draw_hud(
     hovered_id: Option<&str>,
     selected_id: Option<&str>,
     drag_over_folder_id: Option<&str>,
-    drag_over_trash: bool,
+    _drag_over_trash: bool,
     material: DeskMaterial,
     lamp_on: bool,
     room_light_on: bool,
@@ -263,22 +263,6 @@ pub fn draw_hud(
         if let Some((pp, _)) = camera.project_to_screen(POLAROID_POS + Vec3::new(0.0, 1.32, 0.0), logical_size) {
             draw_mini_tip(&painter, pp, "点击更换你的拍立得照片");
         }
-    }
-
-    // 3D Trash Can label (Clock now uses real 3D physical glowing 7-segment LED digits!)
-    if let Some((tr_pos, _)) = camera.project_to_screen(Vec3::new(TRASH_POS.x, 1.04, TRASH_POS.z), logical_size) {
-        let (txt, col) = if drag_over_trash {
-            ("松手移入废纸篓", Color32::from_rgb(255, 130, 140))
-        } else {
-            ("废纸篓", Color32::from_rgba_unmultiplied(210, 205, 198, 185))
-        };
-        painter.text(
-            Pos2::new(tr_pos.x, tr_pos.y),
-            Align2::CENTER_BOTTOM,
-            txt,
-            FontId::proportional(11.5),
-            col,
-        );
     }
 
     // 2. Ultra-Clean Desktop Mode Top Navigation (only shows back pill when inside a subfolder!)

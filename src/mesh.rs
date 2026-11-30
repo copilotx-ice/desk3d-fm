@@ -101,6 +101,22 @@ pub fn make_beveled_box(bevel: f32) -> MeshData {
     MeshData { vertices: v, indices: i }
 }
 
+/// Single-sided unit quad in the XY plane, normal +Z. One clean rectangle so MSAA
+/// can antialias a picture edge instead of a faceted bevel.
+pub fn make_unit_quad() -> MeshData {
+    let mut v = Vec::new();
+    let mut i = Vec::new();
+    push_quad(
+        &mut v,
+        &mut i,
+        Vec3::new(-0.5, -0.5, 0.0),
+        Vec3::new(0.5, -0.5, 0.0),
+        Vec3::new(0.5, 0.5, 0.0),
+        Vec3::new(-0.5, 0.5, 0.0),
+    );
+    MeshData { vertices: v, indices: i }
+}
+
 /// Smooth beveled cylinder (diameter 1.0, height 1.0 along Y).
 pub fn make_cylinder(segs: u32) -> MeshData {
     let rings = [

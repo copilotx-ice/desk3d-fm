@@ -95,6 +95,31 @@ pub struct SavedPlacement {
     pub x: f32,
     pub z: f32,
     pub rot: f32,
+    /// Set for wall-shelf folders so a custom order survives a rescan.
+    #[serde(default)]
+    pub shelf_tier: Option<u8>,
+}
+
+pub fn folder_slot_x(slot: usize) -> f32 {
+    -3.96 + (slot % FOLDERS_PER_SHELF) as f32 * BINDER_STEP_X
+}
+
+pub fn folder_slot_from_x(x: f32) -> usize {
+    let max_slot = (FOLDERS_PER_SHELF - 1) as f32;
+    ((x + 3.96) / BINDER_STEP_X).round().clamp(0.0, max_slot) as usize
+}
+
+pub fn nearest_shelf_tier(y: f32) -> usize {
+    let mut best = 0usize;
+    let mut best_d = f32::MAX;
+    for (i, sy) in SHELF_Y.iter().enumerate() {
+        let d = (y - *sy).abs();
+        if d < best_d {
+            best_d = d;
+            best = i;
+        }
+    }
+    best
 }
 
 #[derive(Debug, Clone)]
@@ -246,12 +271,20 @@ impl LayoutStore {
             .and_then(|m| m.get(name))
     }
 
-    pub fn set(&mut self, dir: &Path, name: &str, x: f32, z: f32, rot: f32) {
+    pub fn set(&mut self, dir: &Path, name: &str, x: f32, z: f32, rot: f32, shelf_tier: Option<u8>) {
         let entry = self
             .dirs
             .entry(dir.to_string_lossy().to_string())
             .or_default();
-        entry.insert(name.to_string(), SavedPlacement { x, z, rot });
+        entry.insert(
+            name.to_string(),
+            SavedPlacement {
+                x,
+                z,
+                rot,
+                shelf_tier,
+            },
+        );
     }
 }
 
@@ -317,18 +350,59 @@ impl FsEngine {
 
         let mut items = Vec::new();
 
-        // 1) Place ALL Folders neatly in horizontal rows across the 3 Wall Shelves!
+        // 1) Place folders on the wall shelves. Saved drags keep their slot; the rest fill holes in name order.
         let max_folders = FOLDERS_PER_SHELF * SHELF_Y.len();
-        for (idx, (name, path, kind, size_bytes, child_count, modified_label)) in
-            dirs_raw.into_iter().take(max_folders).enumerate()
-        {
-            let tier = idx / FOLDERS_PER_SHELF;
-            let slot = idx % FOLDERS_PER_SHELF;
-            let x = -3.96 + slot as f32 * BINDER_STEP_X;
+        type FolderRec = (String, PathBuf, FileKind, u64, Option<usize>, String, f32, usize);
+        let mut slots: Vec<Option<FolderRec>> = (0..max_folders).map(|_| None).collect();
+        let mut pending = Vec::new();
+        for (name, path, kind, size_bytes, child_count, modified_label) in dirs_raw.into_iter().take(max_folders) {
+            if let Some(saved) = self.layouts.get(&self.current_dir, &name) {
+                if let Some(tier_u) = saved.shelf_tier {
+                    let tier = (tier_u as usize).min(SHELF_Y.len() - 1);
+                    let slot = folder_slot_from_x(saved.x);
+                    let idx = tier * FOLDERS_PER_SHELF + slot;
+                    if idx < max_folders && slots[idx].is_none() {
+                        slots[idx] = Some((
+                            name,
+                            path,
+                            kind,
+                            size_bytes,
+                            child_count,
+                            modified_label,
+                            folder_slot_x(slot),
+                            tier,
+                        ));
+                        continue;
+                    }
+                }
+            }
+            pending.push((name, path, kind, size_bytes, child_count, modified_label));
+        }
+        let mut hole = 0usize;
+        for (name, path, kind, size_bytes, child_count, modified_label) in pending {
+            while hole < max_folders && slots[hole].is_some() {
+                hole += 1;
+            }
+            if hole >= max_folders {
+                break;
+            }
+            let tier = hole / FOLDERS_PER_SHELF;
+            let slot = hole % FOLDERS_PER_SHELF;
+            slots[hole] = Some((
+                name,
+                path,
+                kind,
+                size_bytes,
+                child_count,
+                modified_label,
+                folder_slot_x(slot),
+                tier,
+            ));
+        }
+        for slot_data in slots.into_iter().flatten() {
+            let (name, path, kind, size_bytes, child_count, modified_label, x, tier) = slot_data;
             let z = SHELF_Z;
-            let base_y = SHELF_Y[tier];
             let folder_color = deterministic_folder_color(&name);
-
             items.push(DeskItem {
                 id: path.to_string_lossy().to_string(),
                 name,
@@ -339,7 +413,7 @@ impl FsEngine {
                 modified_label,
                 folder_color,
                 shelf_tier: Some(tier),
-                base_y,
+                base_y: SHELF_Y[tier],
                 x,
                 y: 0.0,
                 z: if drop_anim { z - 0.35 } else { z },

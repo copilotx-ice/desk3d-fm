@@ -9,13 +9,14 @@ use crate::camera::StudioCamera;
 use crate::fs_engine::{DeskItem, FileKind, BINDER_D, BINDER_H, BINDER_W, SHELF_Y, SHELF_Z};
 use crate::mesh::{
     make_beveled_box, make_ceramic_mug, make_curved_binder, make_cylinder, make_luxo_shade,
-    make_mesh_bin, make_sphere, make_spring_coil, MeshData, Vertex,
+    make_mesh_bin, make_sphere, make_spring_coil, make_unit_quad, MeshData, Vertex,
 };
 
 // Rgba16Float render targets require 4x MSAA on the supported Metal path.
 pub const MSAA_SAMPLES: u32 = 4;
 const SHADOW_MAP_SIZE: u32 = 1024;
 const POLAROID_TEX_SIZE: u32 = 512;
+const POLAROID_MIP_LEVELS: u32 = 10;
 const HDR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
 
 pub const TRASH_POS: Vec3 = Vec3::new(4.85, 0.0, 1.85);
@@ -296,6 +297,8 @@ pub struct DeskRenderer {
     targets: PostTargets,
 
     boxes: InstancedMesh,
+    panels: InstancedMesh,
+    quads: InstancedMesh,
     cyls: InstancedMesh,
     spheres: InstancedMesh,
     springs: InstancedMesh,
@@ -363,7 +366,7 @@ impl DeskRenderer {
                 height: POLAROID_TEX_SIZE,
                 depth_or_array_layers: 1,
             },
-            mip_level_count: 1,
+            mip_level_count: POLAROID_MIP_LEVELS,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -377,6 +380,7 @@ impl DeskRenderer {
             address_mode_v: wgpu::AddressMode::ClampToEdge,
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
         let default_rgba = generate_default_polaroid_rgba(POLAROID_TEX_SIZE);
@@ -621,6 +625,9 @@ impl DeskRenderer {
         let targets = create_post_targets(device, &post_bgl, &post_sampler, width, height);
 
         let boxes = InstancedMesh::new(device, &make_beveled_box(0.045), 1152);
+        // Near-sharp panels: a fat bevel on a thin frame reads as a serrated border.
+        let panels = InstancedMesh::new(device, &make_beveled_box(0.012), 64);
+        let quads = InstancedMesh::new(device, &make_unit_quad(), 48);
         let cyls = InstancedMesh::new(device, &make_cylinder(40), 256);
         let spheres = InstancedMesh::new(device, &make_sphere(16, 24), 32);
         let springs = InstancedMesh::new(device, &make_spring_coil(11, 10), 16);
@@ -644,6 +651,8 @@ impl DeskRenderer {
             post_sampler,
             targets,
             boxes,
+            panels,
+            quads,
             cyls,
             spheres,
             springs,
@@ -948,36 +957,22 @@ impl DeskRenderer {
             4.2,
         ));
 
-        // Iconic Polaroid instant photo paper frame (wider classic white chin at bottom!)
+        // One sharp card. The photo window is painted in-shader with fwidth AA,
+        // so the white margin is not a second beveled mesh with a jagged rim.
         let card_center = base + Vec3::new(0.0, 0.64, -0.02);
         let paper_col = if hover { [0.99, 0.98, 0.95] } else { [0.94, 0.93, 0.89] };
         let hover_em = if hover { [0.14, 0.13, 0.11] } else { [0.0; 3] };
 
-        self.boxes.push(InstanceRaw::from_quat(
+        self.panels.push(InstanceRaw::from_quat(
             card_center,
             q,
-            Vec3::new(0.96, 1.16, 0.036),
+            Vec3::new(0.96, 1.16, 0.040),
             paper_col,
             paper_col,
             hover_em,
             0.02,
             0.62,
             0.22,
-            0,
-            0.0,
-        ));
-
-        // Glossy instant-film square photo area displaying REAL user-chosen GPU texture (mat_type = 9!)
-        self.boxes.push(InstanceRaw::from_quat(
-            card_center + q * Vec3::new(0.0, 0.085, 0.018),
-            q,
-            Vec3::new(0.82, 0.82, 0.012),
-            [1.0, 1.0, 1.0],
-            [1.0, 1.0, 1.0],
-            [0.04, 0.04, 0.04],
-            0.04,
-            0.12,
-            0.95, // Real glossy Polaroid instant-film clearcoat reflection!
             9,
             0.0,
         ));
@@ -985,6 +980,8 @@ impl DeskRenderer {
 
     fn build_scene_instances(&mut self, info: &RenderStateInfo<'_>) -> (Vec3, Vec3) {
         self.boxes.clear();
+        self.panels.clear();
+        self.quads.clear();
         self.cyls.clear();
         self.spheres.clear();
         self.springs.clear();
@@ -1224,17 +1221,34 @@ impl DeskRenderer {
                         [0.14 * dim, 0.15 * dim, 0.18 * dim], [0.14 * dim, 0.15 * dim, 0.18 * dim],
                         [0.0; 3], 0.78, 0.32, 0.1, 5, seed,
                     ));
-                    self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.46, z), Vec3::new(rot.x - 0.22, rot.y, rot.z),
-                        Vec3::new(1.18, 0.86, 0.09),
-                        [0.15 * dim, 0.16 * dim, 0.20 * dim], [0.15 * dim, 0.16 * dim, 0.20 * dim],
-                        [boost * 0.5, boost * 0.2, boost * 0.3], 0.85, 0.24, 0.40, 5, seed,
+                    let qf = Quat::from_euler(glam::EulerRot::YXZ, rot.y, rot.x - 0.22, rot.z);
+                    let frame_c = Vec3::new(x, y + 0.46, z);
+                    self.panels.push(InstanceRaw::from_quat(
+                        frame_c,
+                        qf,
+                        Vec3::new(1.18, 0.86, 0.08),
+                        [0.15 * dim, 0.16 * dim, 0.20 * dim],
+                        [0.15 * dim, 0.16 * dim, 0.20 * dim],
+                        [boost * 0.5, boost * 0.2, boost * 0.3],
+                        0.85,
+                        0.24,
+                        0.40,
+                        5,
+                        seed,
                     ));
-                    self.boxes.push(InstanceRaw::new(
-                        Vec3::new(x, y + 0.46, z + 0.04), Vec3::new(rot.x - 0.22, rot.y, rot.z),
-                        Vec3::new(1.02, 0.72, 0.04),
-                        [dim, dim, dim], [dim, dim, dim], [0.14 * dim, 0.10 * dim, 0.16 * dim],
-                        0.08, 0.10, 0.98, 4, seed,
+                    // Flat print, slightly in front of the frame, so the opening is one MSAA edge.
+                    self.quads.push(InstanceRaw::from_quat(
+                        frame_c + qf * Vec3::new(0.0, 0.0, 0.046),
+                        qf,
+                        Vec3::new(1.02, 0.72, 1.0),
+                        [dim, dim, dim],
+                        [0.10 * dim, 0.11 * dim, 0.14 * dim],
+                        [0.14 * dim, 0.10 * dim, 0.16 * dim],
+                        0.08,
+                        0.10,
+                        0.98,
+                        4,
+                        seed,
                     ));
                 }
                 FileKind::Model => {
@@ -1290,6 +1304,8 @@ impl DeskRenderer {
     ) {
         let (bulb_pos, aim_dir) = self.build_scene_instances(info);
         self.boxes.upload(queue);
+        self.panels.upload(queue);
+        self.quads.upload(queue);
         self.cyls.upload(queue);
         self.spheres.upload(queue);
         self.springs.upload(queue);
@@ -1335,6 +1351,8 @@ impl DeskRenderer {
             spass.set_pipeline(&self.shadow_pipeline);
             spass.set_bind_group(0, &self.shadow_bind_group, &[]);
             self.boxes.draw(&mut spass);
+            self.panels.draw(&mut spass);
+            self.quads.draw(&mut spass);
             self.cyls.draw(&mut spass);
             self.spheres.draw(&mut spass);
             self.springs.draw(&mut spass);
@@ -1375,6 +1393,8 @@ impl DeskRenderer {
             rpass.set_pipeline(&self.main_pipeline);
             rpass.set_bind_group(0, &self.bind_group, &[]);
             self.boxes.draw(&mut rpass);
+            self.panels.draw(&mut rpass);
+            self.quads.draw(&mut rpass);
             self.cyls.draw(&mut rpass);
             self.spheres.draw(&mut rpass);
             self.springs.draw(&mut rpass);
@@ -1437,25 +1457,55 @@ impl DeskRenderer {
 }
 
 fn upload_polaroid_rgba(queue: &wgpu::Queue, tex: &wgpu::Texture, rgba: &[u8]) {
-    queue.write_texture(
-        wgpu::TexelCopyTextureInfo {
-            texture: tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        rgba,
-        wgpu::TexelCopyBufferLayout {
-            offset: 0,
-            bytes_per_row: Some(POLAROID_TEX_SIZE * 4),
-            rows_per_image: Some(POLAROID_TEX_SIZE),
-        },
-        wgpu::Extent3d {
-            width: POLAROID_TEX_SIZE,
-            height: POLAROID_TEX_SIZE,
-            depth_or_array_layers: 1,
-        },
-    );
+    let mut level = rgba.to_vec();
+    let mut size = POLAROID_TEX_SIZE;
+    for mip in 0..POLAROID_MIP_LEVELS {
+        queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: tex,
+                mip_level: mip,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            &level,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(size * 4),
+                rows_per_image: Some(size),
+            },
+            wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+        );
+        if size == 1 {
+            break;
+        }
+        level = downsample_rgba(&level, size);
+        size /= 2;
+    }
+}
+
+fn downsample_rgba(src: &[u8], size: u32) -> Vec<u8> {
+    let n = size / 2;
+    let mut dst = vec![0u8; (n * n * 4) as usize];
+    for y in 0..n {
+        for x in 0..n {
+            for c in 0..4 {
+                let mut acc = 0u32;
+                for dy in 0..2u32 {
+                    for dx in 0..2u32 {
+                        let sx = x * 2 + dx;
+                        let sy = y * 2 + dy;
+                        acc += src[((sy * size + sx) * 4 + c) as usize] as u32;
+                    }
+                }
+                dst[((y * n + x) * 4 + c) as usize] = (acc / 4) as u8;
+            }
+        }
+    }
+    dst
 }
 
 /// Generate a warm nostalgic golden-hour instant film default photo until the user picks their own!

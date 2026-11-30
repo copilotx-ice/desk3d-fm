@@ -21,7 +21,10 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{CursorIcon, Window, WindowId};
 
 use crate::camera::{ray_aabb, StudioCamera, MAT_TOP_Y};
-use crate::fs_engine::{tidy_items, DeskItem, FileKind, FsEngine, SHELF_Z};
+use crate::fs_engine::{
+    folder_slot_from_x, folder_slot_x, nearest_shelf_tier, tidy_items, DeskItem, FileKind, FsEngine,
+    BINDER_STEP_X, FOLDERS_PER_SHELF, SHELF_Y, SHELF_Z,
+};
 use crate::renderer::{
     DeskMaterial, DeskRenderer, RenderStateInfo, LAMP_BASE_POS, LAMP_WRIST_POS, POLAROID_POS,
     TRASH_POS, WALL_SWITCH_POS,
@@ -159,6 +162,63 @@ struct DragState {
     moved: bool,
     over_folder_id: Option<String>,
     over_trash: bool,
+    /// Folder being reordered along the wall shelves, rather than a file on the desk.
+    shelf_drag: bool,
+    home_tx: f32,
+    home_tier: Option<usize>,
+    home_base_y: f32,
+}
+
+struct GpuSession {
+    surface: wgpu::Surface<'static>,
+    adapter: wgpu::Adapter,
+}
+
+fn gpu_backend_candidates() -> Vec<wgpu::Backends> {
+    if let Some(from_env) = wgpu::Backends::from_env() {
+        return vec![from_env];
+    }
+    if cfg!(target_os = "windows") {
+        // wgpu's default set includes OpenGL and often prefers NVIDIA's Vulkan ICD.
+        // Both live in nvoglv64.dll and access-violate on this MSAA HDR path.
+        // DX12 is the stable Windows backend; Vulkan is only a fallback.
+        vec![wgpu::Backends::DX12, wgpu::Backends::VULKAN]
+    } else {
+        vec![wgpu::Backends::PRIMARY]
+    }
+}
+
+fn open_gpu_session(window: Arc<Window>) -> GpuSession {
+    let mut errors = Vec::new();
+    for backends in gpu_backend_candidates() {
+        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends,
+            ..Default::default()
+        });
+        let surface = match instance.create_surface(window.clone()) {
+            Ok(surface) => surface,
+            Err(err) => {
+                errors.push(format!("{backends:?}: create surface: {err}"));
+                continue;
+            }
+        };
+        match pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: false,
+        })) {
+            Some(adapter) => return GpuSession { surface, adapter },
+            None => errors.push(format!("{backends:?}: no compatible adapter")),
+        }
+    }
+    panic!(
+        "find compatible GPU adapter ({})",
+        if errors.is_empty() {
+            "no backends".to_string()
+        } else {
+            errors.join("; ")
+        }
+    );
 }
 
 struct GpuApp {
@@ -224,17 +284,7 @@ impl GpuApp {
         }
 
         let size = window.inner_size();
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor::default());
-        let surface = instance
-            .create_surface(window.clone())
-            .expect("create wgpu surface");
-
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-        }))
-        .expect("find compatible GPU adapter");
+        let GpuSession { surface, adapter } = open_gpu_session(window.clone());
 
         let (device, queue) = pollster::block_on(adapter.request_device(
             &wgpu::DeviceDescriptor {
@@ -555,9 +605,8 @@ impl GpuApp {
                 UiAction::TidyDesk => {
                     tidy_items(&mut self.items);
                     for it in &self.items {
-                        if it.kind != FileKind::Dir {
-                            self.fs.layouts.set(&self.fs.current_dir, &it.name, it.tx, it.tz, it.rot);
-                        }
+                        let tier = if it.kind == FileKind::Dir { it.shelf_tier.map(|t| t as u8) } else { None };
+                        self.fs.layouts.set(&self.fs.current_dir, &it.name, it.tx, it.tz, it.rot, tier);
                     }
                     self.fs.layouts.save();
                     self.show_toast("书架与桌面已整理完毕");
@@ -657,23 +706,27 @@ impl GpuApp {
             return;
         };
 
-        // Folders on wall shelves are clicked/double-clicked to open (fixed neatly on shelves);
-        // Desk files can be freely picked up and dragged onto desk spots, shelf folders, or trash!
+        // Shelf folders can be dragged onto another slot to swap. A click that doesn't
+        // move still selects, and a double-click opens the folder.
         if self.items[idx].kind == FileKind::Dir {
-            let item = self.items[idx].clone();
-            let now = Instant::now();
-            let is_dbl = self
-                .last_click
-                .as_ref()
-                .map(|(lid, t)| lid == &item.id && now.duration_since(*t).as_millis() < 360)
-                .unwrap_or(false);
-            if is_dbl {
-                self.last_click = None;
-                self.open_item_by_id(&item.id);
-            } else {
-                self.selected_id = Some(item.id.clone());
-                self.last_click = Some((item.id, now));
-            }
+            let it = &self.items[idx];
+            self.drag_obj = Some(DragState {
+                item_idx: idx,
+                off_x: 0.0,
+                off_z: 0.0,
+                start_px: self.cursor_logical,
+                last_x: it.x,
+                last_z: it.z,
+                moved: false,
+                over_folder_id: None,
+                over_trash: false,
+                shelf_drag: true,
+                home_tx: it.tx,
+                home_tier: it.shelf_tier,
+                home_base_y: it.base_y,
+            });
+            self.selected_id = Some(it.id.clone());
+            self.window.set_cursor(CursorIcon::Grabbing);
             return;
         }
 
@@ -689,6 +742,10 @@ impl GpuApp {
                 moved: false,
                 over_folder_id: None,
                 over_trash: false,
+                shelf_drag: false,
+                home_tx: it.tx,
+                home_tier: None,
+                home_base_y: it.base_y,
             });
             self.window.set_cursor(CursorIcon::Grabbing);
         }
@@ -749,7 +806,24 @@ impl GpuApp {
             if (pos_logical - d.start_px).length() > 5.0 {
                 d.moved = true;
             }
-            if d.moved {
+            if d.moved && d.shelf_drag {
+                if let Some(hit) = self.camera.screen_to_z_plane(pos_logical, self.logical_size(), SHELF_Z + 0.35) {
+                    let tier = nearest_shelf_tier(hit.y);
+                    let max_x = folder_slot_x(FOLDERS_PER_SHELF - 1);
+                    let x = hit.x.clamp(folder_slot_x(0), max_x);
+                    if let Some(item) = self.items.get_mut(d.item_idx) {
+                        item.tx = x;
+                        item.tz = SHELF_Z + 0.72;
+                        item.ty = 0.08;
+                        item.shelf_tier = Some(tier);
+                        item.base_y = SHELF_Y[tier];
+                    }
+                    d.over_folder_id = self.pick_item(pos_logical, Some(d.item_idx), true).and_then(|i| {
+                        self.items.get(i).map(|it| it.id.clone())
+                    });
+                    d.over_trash = false;
+                }
+            } else if d.moved {
                 // First check if the user is aiming the dragged file directly at a WALL-SHELF FOLDER!
                 if let Some(f_idx) = self.pick_item(pos_logical, Some(d.item_idx), true) {
                     let fx = self.items[f_idx].x;
@@ -805,10 +879,113 @@ impl GpuApp {
         let hit = self.pick_item(pos_logical, None, false);
         self.hovered_id = hit.and_then(|i| self.items.get(i).map(|it| it.id.clone()));
         self.window.set_cursor(match hit.and_then(|i| self.items.get(i)) {
-            Some(it) if it.kind == FileKind::Dir => CursorIcon::Pointer,
+            Some(it) if it.kind == FileKind::Dir => CursorIcon::Grab,
             Some(_) => CursorIcon::Grab,
             None => CursorIcon::Default,
         });
+    }
+
+    fn persist_folder_slot(&mut self, idx: usize) {
+        let Some(item) = self.items.get(idx) else {
+            return;
+        };
+        let Some(tier) = item.shelf_tier else {
+            return;
+        };
+        self.fs.layouts.set(
+            &self.fs.current_dir,
+            &item.name,
+            item.tx,
+            SHELF_Z,
+            0.0,
+            Some(tier as u8),
+        );
+    }
+
+    fn swap_folder_slots(&mut self, idx: usize, other: usize, home_tx: f32, home_tier: Option<usize>, home_base_y: f32) {
+        let other_tx = self.items[other].tx;
+        let other_tier = self.items[other].shelf_tier;
+        let other_base = self.items[other].base_y;
+        if let Some(item) = self.items.get_mut(other) {
+            item.tx = home_tx;
+            item.tz = SHELF_Z;
+            item.ty = 0.0;
+            item.shelf_tier = home_tier;
+            item.base_y = home_base_y;
+        }
+        if let Some(item) = self.items.get_mut(idx) {
+            item.tx = other_tx;
+            item.tz = SHELF_Z;
+            item.ty = 0.0;
+            item.tilt_x = 0.0;
+            item.tilt_z = 0.0;
+            item.shelf_tier = other_tier;
+            item.base_y = other_base;
+        }
+        self.persist_folder_slot(idx);
+        self.persist_folder_slot(other);
+        self.fs.layouts.save();
+    }
+
+    fn finish_shelf_drag(&mut self, d: DragState) {
+        let idx = d.item_idx;
+        if !d.moved {
+            if let Some(item) = self.items.get(idx).cloned() {
+                let now = Instant::now();
+                let is_dbl = self
+                    .last_click
+                    .as_ref()
+                    .map(|(lid, t)| lid == &item.id && now.duration_since(*t).as_millis() < 360)
+                    .unwrap_or(false);
+                if is_dbl {
+                    self.last_click = None;
+                    self.open_item_by_id(&item.id);
+                } else {
+                    self.selected_id = Some(item.id.clone());
+                    self.last_click = Some((item.id, now));
+                }
+            }
+            return;
+        }
+
+        let Some(src_id) = self.items.get(idx).map(|it| it.id.clone()) else {
+            return;
+        };
+        if let Some(folder_id) = d.over_folder_id.clone() {
+            if folder_id != src_id {
+                if let Some(j) = self.items.iter().position(|it| it.id == folder_id) {
+                    self.swap_folder_slots(idx, j, d.home_tx, d.home_tier, d.home_base_y);
+                    self.show_toast("已交换书架位置");
+                    return;
+                }
+            }
+        }
+
+        let tier = self.items[idx].shelf_tier.unwrap_or(0);
+        let dest_x = folder_slot_x(folder_slot_from_x(self.items[idx].tx));
+        let occupant = self.items.iter().position(|it| {
+            it.kind == FileKind::Dir
+                && it.id != src_id
+                && it.shelf_tier == Some(tier)
+                && (it.tx - dest_x).abs() < BINDER_STEP_X * 0.45
+        });
+        if let Some(j) = occupant {
+            self.swap_folder_slots(idx, j, d.home_tx, d.home_tier, d.home_base_y);
+            self.show_toast("已交换书架位置");
+            return;
+        }
+        if let Some(item) = self.items.get_mut(idx) {
+            item.tx = dest_x;
+            item.tz = SHELF_Z;
+            item.ty = 0.0;
+            item.tilt_x = 0.0;
+            item.tilt_z = 0.0;
+            item.shelf_tier = Some(tier);
+            item.base_y = SHELF_Y[tier];
+        }
+        self.persist_folder_slot(idx);
+        self.fs.layouts.save();
+        self.show_toast("已调整书架位置");
     }
 
     fn handle_pointer_up(&mut self) {
@@ -830,6 +1007,10 @@ impl GpuApp {
             return;
         }
         if let Some(d) = self.drag_obj.take() {
+            if d.shelf_drag {
+                self.finish_shelf_drag(d);
+                return;
+            }
             if let Some(item) = self.items.get_mut(d.item_idx) {
                 item.ty = 0.0;
                 item.tilt_x = 0.0;
@@ -859,9 +1040,14 @@ impl GpuApp {
                     }
                 }
                 // Persist custom desk placement on the desk mat!
-                self.fs
-                    .layouts
-                    .set(&self.fs.current_dir, &src_item.name, src_item.tx, src_item.tz, src_item.rot);
+                self.fs.layouts.set(
+                    &self.fs.current_dir,
+                    &src_item.name,
+                    src_item.tx,
+                    src_item.tz,
+                    src_item.rot,
+                    None,
+                );
                 self.fs.layouts.save();
                 return;
             }
@@ -953,6 +1139,12 @@ impl GpuApp {
             let is_match = !query_low.is_empty() && item.name.to_lowercase().contains(&query_low);
 
             if item.kind == FileKind::Dir {
+                if is_drag {
+                    item.x = item.tx;
+                    item.z = item.tz;
+                    item.y = item.ty;
+                    continue;
+                }
                 // Wall-shelf folder slides smoothly FORWARD out of the shelf on hover/select/drop/search!
                 let pull_out: f32 = if is_drop || is_match {
                     0.42

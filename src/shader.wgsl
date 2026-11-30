@@ -212,11 +212,11 @@ const POISSON16: array<vec2<f32>, 16> = array<vec2<f32>, 16>(
 fn sample_shadow_poisson(world_pos: vec3<f32>, N: vec3<f32>, L: vec3<f32>, frag_xy: vec2<f32>) -> f32 {
     let bias_pos = world_pos + N * 0.020;
     let lp = scene.light_view_proj * vec4<f32>(bias_pos, 1.0);
-    let ndc = lp.xyz / lp.w;
+    let ndc = lp.xyz / max(lp.w, 0.0001);
     let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    if (uv.x < 0.01 || uv.x > 0.99 || uv.y < 0.01 || uv.y > 0.99 || ndc.z > 1.0 || ndc.z < 0.0) {
-        return 1.0;
-    }
+    // textureSampleCompare must stay in uniform control flow. An early return here
+    // makes the NVIDIA ICD (nvoglv64.dll) access-violate on Windows.
+    let in_map = uv.x >= 0.01 && uv.x <= 0.99 && uv.y >= 0.01 && uv.y <= 0.99 && ndc.z <= 1.0 && ndc.z >= 0.0;
 
     let ign = fract(52.9829189 * fract(dot(frag_xy, vec2<f32>(0.06711056, 0.00583715))));
     let ang = ign * 6.2831853;
@@ -226,16 +226,17 @@ fn sample_shadow_poisson(world_pos: vec3<f32>, N: vec3<f32>, L: vec3<f32>, frag_
 
     let radius = 2.6 / 1024.0;
     let slope_bias = max(0.0022 * (1.0 - dot(N, L)), 0.0007);
-    let depth = ndc.z - slope_bias;
+    let depth = clamp(ndc.z - slope_bias, 0.0, 1.0);
+    let uv_safe = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
 
     var sum: f32 = 0.0;
     // Four well-spaced taps keep the soft shadow while cutting fragment cost
     // substantially during full-screen movement and lamp steering.
     for (var i = 0; i < 4; i++) {
         let off = (rot * POISSON16[i]) * radius;
-        sum += textureSampleCompare(shadow_map, shadow_sampler, uv + off, depth);
+        sum += textureSampleCompare(shadow_map, shadow_sampler, uv_safe + off, depth);
     }
-    return sum / 4.0;
+    return select(1.0, sum / 4.0, in_map);
 }
 
 fn compute_crevice_ao(wp: vec3<f32>, N: vec3<f32>) -> f32 {
@@ -279,11 +280,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mat_type = i32(round(in.extra.x));
     let seed = in.extra.y;
 
-    // Sample Polaroid texture unconditionally (uniform control flow required by WGSL textureSample)
-    let pol_uv = vec2<f32>(in.local_pos.x + 0.5, 0.5 - in.local_pos.y);
+    // Derivatives and texture samples must run in uniform control flow.
+    // fwidth under a material branch crashes NVIDIA's Windows ICD.
+    let p = vec2<f32>(in.local_pos.x * 84.0, in.local_pos.z * 40.0);
+    let fw = max(fwidth(p), vec2<f32>(0.02));
+    let frame_fw = fwidth(in.local_pos.xy);
+
+    // Photo window inside the polaroid card, in local -0.5..0.5 (card is 0.96 x 1.16,
+    // print is a 0.82 square shifted up so the classic wide chin stays white).
+    let pol_bmin = vec2<f32>(-0.427, -0.280);
+    let pol_bmax = vec2<f32>(0.427, 0.427);
+    let pol_uv = vec2<f32>(
+        (in.local_pos.x - pol_bmin.x) / (pol_bmax.x - pol_bmin.x),
+        (pol_bmax.y - in.local_pos.y) / (pol_bmax.y - pol_bmin.y),
+    );
     let pol_sample = textureSample(polaroid_tex, polaroid_samp, clamp(pol_uv, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
 
-    // 8 = REAL SEE-THROUGH WIRE-MESH METAL WASTEBASKET (discard diamond holes!)
+    // 8 = REAL SEE-THROUGH WIRE-MESH METAL WASTEBASKET (discard diamond holes after sampling)
+    var punch_hole = false;
     if (mat_type == 8) {
         // Keep top rolled rim (y > 0.435) and bottom base (y < -0.42) solid steel; perforate the body wall!
         if (in.local_pos.y > -0.42 && in.local_pos.y < 0.435) {
@@ -295,7 +309,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             // Also keep 4 slender vertical stiffening ribs intact
             let rib = abs(fract(theta * (2.0 / PI)) - 0.5);
             if (min(d1, d2) > 0.145 && rib > 0.03) {
-                discard;
+                punch_hole = true;
             }
         }
     }
@@ -321,8 +335,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         N = normalize(N + vec3<f32>((rubber - 0.5) * 0.035, 0.0, (0.5 - rubber) * 0.035));
 
         if (N.y > 0.65) {
-            let p = vec2<f32>(in.local_pos.x * 84.0, in.local_pos.z * 40.0);
-            let fw = max(fwidth(p), vec2<f32>(0.02));
             let in_grid = abs(p.x) <= 38.0 && abs(p.y) <= 17.5;
             let ink_col = in.color2_rough.rgb;
             var ink = 0.0;
@@ -419,6 +431,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let sun = smoothstep(0.22, 0.12, length(vec2<f32>(u - 0.54, v - 0.52)));
         let ridge = step(v, 0.25 + 0.08 * sin(u * 6.5 + seed * 3.0) + 0.035 * cos(u * 19.0));
         albedo = mix(sky + vec3<f32>(1.15, 0.92, 0.62) * sun, vec3<f32>(0.05, 0.06, 0.10), ridge);
+        // Soften the print against the frame so the rectangle is not a hard stair-step.
+        let edge = 0.5 - max(abs(in.local_pos.x), abs(in.local_pos.y));
+        let aa = max(max(frame_fw.x, frame_fw.y), 0.001);
+        let inside = smoothstep(0.0, aa * 1.25, edge);
+        albedo = mix(vec3<f32>(0.10, 0.11, 0.14), albedo, inside);
     }
     // 5 = Anodized Brushed Metal
     else if (mat_type == 5) {
@@ -443,9 +460,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let vig = exp(-pow(in.world_pos.x * 0.11, 2.0) - pow((in.world_pos.y - 2.6) * 0.16, 2.0));
         albedo *= (0.62 + 0.45 * vig);
     }
-    // 9 = USER-SELECTED REAL POLAROID PHOTO TEXTURE!
+    // 9 = Polaroid card: white margin + antialiased photo window on the front face.
     else if (mat_type == 9) {
-        albedo = pol_sample;
+        let on_front = in.local_pos.z > 0.45;
+        let lp = in.local_pos.xy;
+        let d = max(pol_bmin - lp, lp - pol_bmax);
+        let outside = max(d.x, d.y);
+        let aa = max(max(frame_fw.x, frame_fw.y), 0.001);
+        let cover = (1.0 - smoothstep(-aa, aa, outside)) * select(0.0, 1.0, on_front);
+        albedo = mix(albedo, pol_sample, cover);
+        roughness = mix(roughness, 0.16, cover);
+        clearcoat = mix(clearcoat, 0.9, cover);
     }
 
     let ao = compute_crevice_ao(in.world_pos, N);
@@ -459,6 +484,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let spot_cone = smoothstep(0.42, 0.86, spot_cos);
     let lamp_atten = 1.0 / (1.0 + 0.032 * lamp_dist * lamp_dist);
     let shadow = sample_shadow_poisson(in.world_pos, N, L_lamp, in.clip_pos.xy);
+    if (punch_hole) {
+        discard;
+    }
     // Clean high-CRI natural studio daylight-warm bulb (~4800K natural light!)
     let natural_bulb = vec3<f32>(1.0, 0.95, 0.88);
     let lamp_rad = natural_bulb * (7.2 * lamp_on) * spot_cone * lamp_atten * mix(0.12, 1.0, shadow);
