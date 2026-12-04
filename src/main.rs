@@ -2,6 +2,8 @@
 
 mod camera;
 mod desktop_mode;
+mod file_icons;
+mod flip_digits;
 mod fs_engine;
 mod mesh;
 mod renderer;
@@ -10,7 +12,7 @@ mod ui;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use glam::{Vec2, Vec3};
 use winit::application::ApplicationHandler;
@@ -252,6 +254,7 @@ struct GpuApp {
     prop_drag: Option<PropDrag>,
     dragging_lamp: bool,
     lamp_drag_start_px: Vec2,
+    lamp_drag_last_px: Vec2,
     lamp_drag_moved: bool,
     lamp_hover: bool,
     switch_hover: bool,
@@ -259,6 +262,7 @@ struct GpuApp {
     desktop_mode: bool,
     screen_idx: usize,
     menu_open: bool,
+    show_file_names: bool,
     should_quit: bool,
     search_query: String,
 
@@ -271,6 +275,7 @@ struct GpuApp {
     toast: Option<(String, Instant)>,
     start_time: Instant,
     last_frame: Instant,
+    last_input: Instant,
 }
 
 impl GpuApp {
@@ -368,6 +373,7 @@ impl GpuApp {
             prop_drag: None,
             dragging_lamp: false,
             lamp_drag_start_px: Vec2::ZERO,
+            lamp_drag_last_px: Vec2::ZERO,
             lamp_drag_moved: false,
             lamp_hover: false,
             switch_hover: false,
@@ -375,6 +381,7 @@ impl GpuApp {
             desktop_mode,
             screen_idx,
             menu_open: false,
+            show_file_names: false,
             should_quit: false,
             search_query: String::new(),
             cursor_logical: Vec2::ZERO,
@@ -385,6 +392,7 @@ impl GpuApp {
             toast: None,
             start_time: Instant::now(),
             last_frame: Instant::now(),
+            last_input: Instant::now(),
         };
         // Trigger non-blocking background directory scan so macOS TCC permission prompt never freezes GPU init!
         app.reload_dir(true);
@@ -465,7 +473,7 @@ impl GpuApp {
                 self.polaroid_pos + Vec3::new(-0.56, 0.0, -0.28),
                 self.polaroid_pos + Vec3::new(0.56, 1.32, 0.28),
             ),
-            (InteractiveProp::Clock, self.clock_pos - Vec3::new(0.85, 0.08, 0.30), self.clock_pos + Vec3::new(0.85, 0.85, 0.30)),
+            (InteractiveProp::Clock, self.clock_pos + Vec3::new(-0.88, -0.46, -0.40), self.clock_pos + Vec3::new(0.88, 0.46, 0.40)),
             (InteractiveProp::TrashBin, self.trash_pos - Vec3::new(0.55, 0.0, 0.55), self.trash_pos + Vec3::new(0.55, 1.0, 0.55)),
         ];
 
@@ -674,6 +682,7 @@ impl GpuApp {
                 InteractiveProp::LampShade => {
                     self.dragging_lamp = true;
                     self.lamp_drag_start_px = self.cursor_logical;
+                    self.lamp_drag_last_px = self.cursor_logical;
                     self.lamp_drag_moved = false;
                     self.window.set_cursor(CursorIcon::Grabbing);
                     return;
@@ -788,13 +797,13 @@ impl GpuApp {
                 if self.target_lamp < 0.5 {
                     self.target_lamp = 1.0;
                 }
-                if let Some(pt) = self.camera.screen_to_desk_plane(pos_logical, self.logical_size()) {
-                    self.target_lamp_aim = Vec3::new(
-                        pt.x.clamp(-4.6, 4.8),
-                        0.0,
-                        pt.z.clamp(-2.5, 2.4),
-                    );
-                }
+                let delta = pos_logical - self.lamp_drag_last_px;
+                self.lamp_drag_last_px = pos_logical;
+                let eye_distance = self.camera.current_eye().distance(self.target_lamp_aim);
+                let units = 2.0 * eye_distance * (self.camera.fov_y * 0.5).tan()
+                    / self.logical_size().y.max(1.0);
+                self.target_lamp_aim.x = (self.target_lamp_aim.x + delta.x * units).clamp(-5.8, 5.8);
+                self.target_lamp_aim.z = (self.target_lamp_aim.z + delta.y * units * 1.5).clamp(-3.1, 2.6);
             }
             self.lamp_hover = true;
             self.switch_hover = false;
@@ -1083,7 +1092,10 @@ impl GpuApp {
             if let Ok(res) = rx.try_recv() {
                 self.pending_scan = None;
                 match res {
-                    Ok(list) => self.items = list,
+                    Ok(list) => {
+                        self.renderer.reset_file_icons();
+                        self.items = list;
+                    }
                     Err(err) => self.show_toast(err),
                 }
             }
@@ -1120,7 +1132,7 @@ impl GpuApp {
         let k = 1.0 - (-12.0 * dt).exp();
         self.lamp_on += (self.target_lamp - self.lamp_on) * k;
         self.room_light_on += (self.target_room_light - self.room_light_on) * k;
-        let k_aim = 1.0 - (-18.0 * dt).exp();
+        let k_aim = 1.0 - (-30.0 * dt).exp();
         self.lamp_aim = self.lamp_aim.lerp(self.target_lamp_aim, k_aim);
 
         let dragging_idx = self.drag_obj.as_ref().map(|d| d.item_idx);
@@ -1248,6 +1260,7 @@ impl GpuApp {
                 self.polaroid_hover,
                 self.desktop_mode,
                 &mut self.menu_open,
+                &mut self.show_file_names,
                 &mut self.search_query,
                 toast_str,
             );
@@ -1326,8 +1339,17 @@ impl ApplicationHandler for AppRunner {
             return;
         };
 
+        if matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::MouseInput { .. }
+            | WindowEvent::MouseWheel { .. } | WindowEvent::KeyboardInput { .. }
+            | WindowEvent::Resized(_) | WindowEvent::CursorLeft { .. }) {
+            app.last_input = Instant::now();
+            app.window.request_redraw();
+        }
         let resp = app.egui_state.on_window_event(&app.window, &event);
-        if resp.consumed {
+        if resp.consumed && !app.dragging_lamp {
+            if matches!(event, WindowEvent::CursorMoved { .. } | WindowEvent::CursorLeft { .. }) {
+                app.hovered_id = None;
+            }
             app.window.request_redraw();
             return;
         }
@@ -1336,6 +1358,7 @@ impl ApplicationHandler for AppRunner {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(sz) => app.resize(sz),
             WindowEvent::ScaleFactorChanged { .. } => app.resize(app.window.inner_size()),
+            WindowEvent::CursorLeft { .. } => app.hovered_id = None,
             WindowEvent::CursorMoved { position, .. } => {
                 let sf = app.window.scale_factor() as f32;
                 app.handle_pointer_move(Vec2::new(position.x as f32 / sf, position.y as f32 / sf));
@@ -1386,16 +1409,23 @@ impl ApplicationHandler for AppRunner {
         }
     }
 
-    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+    fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if let Some(app) = &self.app {
-            app.window.request_redraw();
+            let active = app.last_input.elapsed() < Duration::from_secs(2)
+                || app.renderer.clock_is_flipping() || app.pending_scan.is_some();
+            let interval = Duration::from_millis(if active { 16 } else { 200 });
+            let deadline = app.last_frame + interval;
+            if Instant::now() >= deadline {
+                app.window.request_redraw();
+            }
+            event_loop.set_control_flow(ControlFlow::WaitUntil(deadline.max(Instant::now() + Duration::from_millis(1))));
         }
     }
 }
 
 fn main() {
     let event_loop = EventLoop::new().expect("create event loop");
-    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.set_control_flow(ControlFlow::Wait);
     let mut runner = AppRunner { app: None };
     event_loop.run_app(&mut runner).expect("run event loop");
 }

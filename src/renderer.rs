@@ -6,6 +6,8 @@ use glam::{Mat4, Quat, Vec3};
 use wgpu::util::DeviceExt;
 
 use crate::camera::StudioCamera;
+use crate::file_icons::FileIconAtlas;
+use crate::flip_digits::{digit_atlas_rgba, DIGIT_COUNT, DIGIT_H, DIGIT_W};
 use crate::fs_engine::{
     DeskItem, FileKind, BINDER_D, BINDER_H, BINDER_W, FILE_ICON_SCALE, SHELF_Y, SHELF_Z,
 };
@@ -270,6 +272,14 @@ pub struct RenderStateInfo<'a> {
     pub search_query: &'a str,
 }
 
+#[derive(Clone, Copy)]
+struct Flap {
+    shown: u8,
+    from: u8,
+    to: u8,
+    anim: f32,
+}
+
 struct PostTargets {
     hdr_msaa_view: wgpu::TextureView,
     hdr_resolve_view: wgpu::TextureView,
@@ -293,6 +303,13 @@ pub struct DeskRenderer {
     bind_group: wgpu::BindGroup,
     shadow_view: wgpu::TextureView,
     polaroid_tex: wgpu::Texture,
+    // Kept alive: the bind group only holds a view.
+    #[allow(dead_code)]
+    digit_tex: wgpu::Texture,
+    icon_tex: wgpu::Texture,
+    icons: FileIconAtlas,
+    flaps: [Flap; 4],
+    flap_time: f32,
 
     post_bgl: wgpu::BindGroupLayout,
     post_sampler: wgpu::Sampler,
@@ -388,6 +405,49 @@ impl DeskRenderer {
         let default_rgba = generate_default_polaroid_rgba(POLAROID_TEX_SIZE);
         upload_polaroid_rgba(queue, &polaroid_tex, &default_rgba);
 
+        let digit_rgba = digit_atlas_rgba();
+        let digit_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("split-flap-digits"),
+            size: wgpu::Extent3d {
+                width: DIGIT_W * DIGIT_COUNT,
+                height: DIGIT_H,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let digit_view = digit_tex.create_view(&Default::default());
+        upload_rgba(queue, &digit_tex, &digit_rgba, DIGIT_W * DIGIT_COUNT, DIGIT_H);
+
+        let icons = FileIconAtlas::new();
+        let icon_tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("file-icon-atlas"),
+            size: wgpu::Extent3d {
+                width: crate::file_icons::ATLAS,
+                height: crate::file_icons::ATLAS,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8UnormSrgb,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let icon_view = icon_tex.create_view(&Default::default());
+        let card_samp = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("card-sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+
         let shadow_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("shadow-bgl"),
             entries: &[wgpu::BindGroupLayoutEntry {
@@ -455,6 +515,38 @@ impl DeskRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 7,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 8,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -466,6 +558,10 @@ impl DeskRenderer {
                 wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::Sampler(&shadow_sampler) },
                 wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&polaroid_view) },
                 wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&polaroid_samp) },
+                wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(&digit_view) },
+                wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&card_samp) },
+                wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(&icon_view) },
+                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&card_samp) },
             ],
         });
 
@@ -628,8 +724,8 @@ impl DeskRenderer {
 
         let boxes = InstancedMesh::new(device, &make_beveled_box(0.045), 1152);
         // Near-sharp panels: a fat bevel on a thin frame reads as a serrated border.
-        let panels = InstancedMesh::new(device, &make_beveled_box(0.012), 64);
-        let quads = InstancedMesh::new(device, &make_unit_quad(), 48);
+        let panels = InstancedMesh::new(device, &make_beveled_box(0.012), 160);
+        let quads = InstancedMesh::new(device, &make_unit_quad(), 96);
         let cyls = InstancedMesh::new(device, &make_cylinder(40), 256);
         let spheres = InstancedMesh::new(device, &make_sphere(16, 24), 32);
         let springs = InstancedMesh::new(device, &make_spring_coil(11, 10), 16);
@@ -649,6 +745,11 @@ impl DeskRenderer {
             bind_group,
             shadow_view,
             polaroid_tex,
+            digit_tex,
+            icon_tex,
+            icons,
+            flaps: [Flap { shown: 255, from: 0, to: 0, anim: 0.0 }; 4],
+            flap_time: 0.0,
             post_bgl,
             post_sampler,
             targets,
@@ -872,72 +973,233 @@ impl DeskRenderer {
         }
     }
 
-    /// Build a large glowing 7-segment clock in a satin-black tech housing.
-    fn build_big_digit_led_clock(&mut self, center: Vec3) {
-        let q = Quat::from_euler(glam::EulerRot::YXZ, -0.24, -0.14, 0.0);
-        let case = [0.035, 0.045, 0.060];
-        let trim = [0.18, 0.22, 0.27];
-        let glass = [0.006, 0.018, 0.024];
-        let glow = [0.92, 0.94, 0.98];
-
-        // Satin graphite body, metallic edge, and deep smoked display glass.
-        self.boxes.push(InstanceRaw::from_quat(
-            center, q, Vec3::new(1.62, 0.78, 0.42),
-            case, case, [0.0; 3], 0.76, 0.24, 0.66, 5, 0.0,
-        ));
-        self.boxes.push(InstanceRaw::from_quat(
-            center + q * Vec3::new(0.0, 0.0, 0.205), q, Vec3::new(1.49, 0.64, 0.035),
-            trim, trim, [0.0; 3], 0.88, 0.20, 0.72, 5, 0.0,
-        ));
-        self.boxes.push(InstanceRaw::from_quat(
-            center + q * Vec3::new(0.0, 0.0, 0.226), q, Vec3::new(1.43, 0.58, 0.018),
-            glass, glass, [0.0; 3], 0.12, 0.10, 0.98, 5, 0.0,
-        ));
-
+    /// Solari-style split-flap clock. Each leaf falls on a hinge when its digit changes.
+    fn build_split_flap_clock(&mut self, center: Vec3, time: f32) {
         let now = Local::now();
-        let digits = [now.hour() / 10, now.hour() % 10, now.minute() / 10, now.minute() % 10];
-        let xs = [-0.46_f32, -0.20, 0.20, 0.46];
-        let led_z = 0.239_f32;
-        const SEG_MASK: [u8; 10] = [
-            0b0111111, 0b0000110, 0b1011011, 0b1001111, 0b1100110,
-            0b1101101, 0b1111101, 0b0000111, 0b1111111, 0b1101111,
+        let digits = [
+            (now.hour() / 10) as u8,
+            (now.hour() % 10) as u8,
+            (now.minute() / 10) as u8,
+            (now.minute() % 10) as u8,
         ];
-        let dw = 0.20_f32;
-        let dh = 0.42_f32;
-        let th = 0.044_f32;
-        let segs = [
-            (0.0, dh * 0.5, dw, th),
-            (dw * 0.5, dh * 0.25, th, dh * 0.46),
-            (dw * 0.5, -dh * 0.25, th, dh * 0.46),
-            (0.0, -dh * 0.5, dw, th),
-            (-dw * 0.5, -dh * 0.25, th, dh * 0.46),
-            (-dw * 0.5, dh * 0.25, th, dh * 0.46),
-            (0.0, 0.0, dw, th),
-        ];
+        self.tick_flaps(digits, time);
 
-        // Only active segments glow, keeping each digit edge sharp.
-        for (digit_idx, &digit) in digits.iter().enumerate() {
-            let mask = SEG_MASK[digit as usize];
-            for (bit, &(sx, sy, w, h)) in segs.iter().enumerate() {
-                let on = mask & (1 << bit) != 0;
-                if !on { continue; }
+        let q = Quat::from_rotation_x(-0.16);
+        let case = [0.10, 0.09, 0.08];
+        let case2 = [0.045, 0.042, 0.040];
+        let brass = [0.62, 0.46, 0.22];
+
+        self.boxes.push(InstanceRaw::from_quat(
+            center + q * Vec3::new(0.0, 0.0, -0.06), q, Vec3::new(1.58, 0.72, 0.30),
+            case, case2, [0.0; 3], 0.62, 0.34, 0.28, 5, 0.0,
+        ));
+        let bezel = [0.03, 0.03, 0.034];
+        self.boxes.push(InstanceRaw::from_quat(
+            center + q * Vec3::new(0.0, 0.26, 0.12), q, Vec3::new(1.46, 0.055, 0.04),
+            bezel, bezel, [0.0; 3], 0.4, 0.45, 0.15, 5, 1.0,
+        ));
+        self.boxes.push(InstanceRaw::from_quat(
+            center + q * Vec3::new(0.0, -0.26, 0.12), q, Vec3::new(1.46, 0.055, 0.04),
+            bezel, bezel, [0.0; 3], 0.4, 0.45, 0.15, 5, 1.0,
+        ));
+        self.boxes.push(InstanceRaw::from_quat(
+            center + q * Vec3::new(-0.72, 0.0, 0.12), q, Vec3::new(0.05, 0.58, 0.04),
+            bezel, bezel, [0.0; 3], 0.4, 0.45, 0.15, 5, 1.0,
+        ));
+        self.boxes.push(InstanceRaw::from_quat(
+            center + q * Vec3::new(0.72, 0.0, 0.12), q, Vec3::new(0.05, 0.58, 0.04),
+            bezel, bezel, [0.0; 3], 0.4, 0.45, 0.15, 5, 1.0,
+        ));
+        for sx in [-0.48_f32, 0.48] {
+            self.boxes.push(InstanceRaw::from_quat(
+                center + q * Vec3::new(sx, -0.39, 0.02), q, Vec3::new(0.26, 0.05, 0.28),
+                brass, brass, [0.0; 3], 0.88, 0.26, 0.45, 5, 0.0,
+            ));
+        }
+
+        let xs = [-0.50_f32, -0.18, 0.18, 0.50];
+        let card_w = 0.28_f32;
+        let half_h = 0.205_f32;
+        let face_z = 0.16_f32;
+        for i in 0..4 {
+            let flap = self.flaps[i];
+            let hinge = Vec3::new(xs[i], 0.015, face_z);
+            let shown = if flap.shown == 255 { digits[i] } else { flap.shown };
+            let flipping = flap.anim > 0.0;
+            let top_digit = if flipping { flap.to } else { shown };
+            let bot_digit = if flipping { flap.from } else { shown };
+
+            self.boxes.push(InstanceRaw::from_quat(
+                center + q * Vec3::new(xs[i], 0.015, face_z - 0.025),
+                q,
+                Vec3::new(card_w + 0.028, half_h * 2.0 + 0.03, 0.02),
+                [0.012, 0.012, 0.014],
+                [0.012, 0.012, 0.014],
+                [0.0; 3],
+                0.15,
+                0.75,
+                0.0,
+                0,
+                0.0,
+            ));
+            self.push_leaf(center + q * (hinge + Vec3::new(0.0, half_h * 0.5, 0.0)), q, card_w, half_h, top_digit, 0.0);
+            self.push_leaf(center + q * (hinge + Vec3::new(0.0, -half_h * 0.5, 0.0)), q, card_w, half_h, bot_digit, 1.0);
+
+            let left = center + q * (hinge + Vec3::new(-card_w * 0.48, 0.0, 0.014));
+            let right = center + q * (hinge + Vec3::new(card_w * 0.48, 0.0, 0.014));
+            self.cyls.push(InstanceRaw::between(left, right, 0.005, [0.22, 0.20, 0.18], 0.75, 0.32, 0.25, 5));
+
+            if flipping {
+                let spin = Quat::from_rotation_x(flap_angle(flap.anim));
+                let mid = hinge + spin * Vec3::new(0.0, half_h * 0.5, 0.018);
+                let q_flap = q * spin;
+                self.push_leaf(center + q * mid, q_flap, card_w, half_h, flap.from, 0.0);
+                let mid_back = hinge + spin * Vec3::new(0.0, half_h * 0.5, 0.010);
+                let q_back = q_flap * Quat::from_rotation_y(std::f32::consts::PI);
+                self.push_leaf(center + q * mid_back, q_back, card_w, half_h, flap.to, 2.0);
                 self.boxes.push(InstanceRaw::from_quat(
-                    center + q * Vec3::new(xs[digit_idx] + sx, sy, led_z), q,
-                    Vec3::new(w, h, 0.014), glow, glow,
+                    center + q * mid,
+                    q_flap,
+                    Vec3::new(card_w * 0.98, half_h * 0.98, 0.010),
+                    [0.03, 0.03, 0.032],
+                    [0.03, 0.03, 0.032],
                     [0.0; 3],
-                    0.08, 0.18, 0.0, 0, 0.0,
+                    0.25,
+                    0.5,
+                    0.05,
+                    0,
+                    0.0,
                 ));
             }
         }
-        // Center colon, softly pulsing once per second.
-        for cy in [-0.085_f32, 0.085] {
-            let dot = if now.second() % 2 == 0 { glow } else { [0.28, 0.30, 0.34] };
-            self.boxes.push(InstanceRaw::from_quat(
-                center + q * Vec3::new(0.0, cy, led_z), q,
-                Vec3::new(0.036, 0.036, 0.014), dot, dot,
-                [0.0; 3], 0.08, 0.18, 0.0, 0, 0.0,
-            ));
+        for cx in [0.0_f32] {
+            for cy in [0.09_f32, -0.06] {
+                self.boxes.push(InstanceRaw::from_quat(
+                    center + q * Vec3::new(cx, cy, face_z + 0.012),
+                    q,
+                    Vec3::new(0.032, 0.032, 0.018),
+                    [0.86, 0.82, 0.72],
+                    [0.86, 0.82, 0.72],
+                    [0.0; 3],
+                    0.12,
+                    0.4,
+                    0.15,
+                    0,
+                    0.0,
+                ));
+            }
         }
+    }
+
+    pub fn clock_is_flipping(&self) -> bool {
+        self.flaps.iter().any(|flap| flap.anim > 0.0)
+    }
+
+    fn tick_flaps(&mut self, digits: [u8; 4], time: f32) {
+        let dt = if self.flap_time == 0.0 {
+            0.0
+        } else {
+            (time - self.flap_time).clamp(0.0, 0.05)
+        };
+        self.flap_time = time.max(0.0001);
+        for i in 0..4 {
+            let target = digits[i];
+            let flap = &mut self.flaps[i];
+            if flap.shown == 255 {
+                flap.shown = target;
+                flap.from = target;
+                flap.to = target;
+                flap.anim = 0.0;
+                continue;
+            }
+            if flap.anim <= 0.0 {
+                if flap.shown != target {
+                    flap.from = flap.shown;
+                    flap.to = target;
+                    flap.anim = 0.001;
+                }
+            } else {
+                flap.anim += dt / 0.46;
+                if flap.anim >= 1.0 {
+                    flap.shown = flap.to;
+                    flap.anim = 0.0;
+                    if flap.shown != target {
+                        flap.from = flap.shown;
+                        flap.to = target;
+                        flap.anim = 0.001;
+                    }
+                }
+            }
+        }
+    }
+
+    fn push_leaf(&mut self, pos: Vec3, q: Quat, w: f32, h: f32, digit: u8, mode: f32) {
+        let mut inst = InstanceRaw::from_quat(
+            pos,
+            q,
+            Vec3::new(w, h, 1.0),
+            [0.07, 0.07, 0.075],
+            [0.07, 0.07, 0.075],
+            [0.0; 3],
+            0.04,
+            0.62,
+            0.06,
+            11,
+            0.0,
+        );
+        inst.extra[1] = digit as f32;
+        inst.extra[2] = mode;
+        self.quads.push(inst);
+    }
+
+    /// Small standing card. The front face is the operating system's icon for this file.
+    pub fn reset_file_icons(&mut self) { self.icons = FileIconAtlas::new(); }
+
+    fn push_file_card(
+        &mut self,
+        anchor: Vec3,
+        x: f32,
+        y: f32,
+        z: f32,
+        rot: Vec3,
+        dim: f32,
+        boost: f32,
+        path: &std::path::Path,
+    ) {
+        let slot = self.icons.slot_for_path(path) as f32;
+        let q = Quat::from_euler(glam::EulerRot::YXZ, rot.y, rot.x - 0.50, rot.z);
+        let (center, scale) = file_icon(anchor, Vec3::new(x, y + 0.48, z), Vec3::new(0.78, 0.86, 0.055));
+        let card = [0.20 * dim, 0.205 * dim, 0.22 * dim];
+        let mut inst = InstanceRaw::from_quat(
+            center,
+            q,
+            scale,
+            card,
+            card,
+            [boost * 0.22, boost * 0.22, boost * 0.18],
+            0.05,
+            0.5,
+            0.1,
+            10,
+            0.0,
+        );
+        inst.extra[1] = slot;
+        inst.extra[3] = scale.x / scale.y.max(0.001);
+        self.panels.push(inst);
+        let (foot_p, foot_s) = file_icon(anchor, Vec3::new(x, y + 0.03, z + 0.04), Vec3::new(0.40, 0.04, 0.28));
+        self.boxes.push(InstanceRaw::new(
+            foot_p,
+            Vec3::new(rot.x, rot.y, rot.z),
+            foot_s,
+            [0.11 * dim, 0.11 * dim, 0.12 * dim],
+            [0.11 * dim, 0.11 * dim, 0.12 * dim],
+            [0.0; 3],
+            0.35,
+            0.42,
+            0.12,
+            5,
+            0.0,
+        ));
     }
 
     /// Build a Classic Polaroid Instant Photo Standing Frame just to the left of the Clock!
@@ -1068,8 +1330,8 @@ impl DeskRenderer {
         // 8. POLAROID PHOTO FRAME (Just to the left of the Big-Digit Clock!)
         self.build_polaroid_frame(wood1, wood2, info.polaroid_pos, info.polaroid_hover);
 
-        // 9. BIG-DIGIT 3D LED DIGITAL DESK CLOCK
-        self.build_big_digit_led_clock(info.clock_pos);
+        // 9. SPLIT-FLAP MECHANICAL DESK CLOCK
+        self.build_split_flap_clock(info.clock_pos, info.time);
 
         // 10. OPEN-TOP WIRE-MESH METAL TRASH BIN (无盖金属网格笔筒废纸篓, mat_type = 8!)
         let tx = info.trash_pos.x;
@@ -1187,123 +1449,8 @@ impl DeskRenderer {
                         [0.03, 0.03, 0.04], [0.03, 0.03, 0.04], [0.0; 3], 0.1, 0.9, 0.0, 0, seed,
                     ));
                 }
-                FileKind::Doc => {
-                    let (p, s) = file_icon(anchor, Vec3::new(x + 0.03, y + 0.028, z + 0.02), Vec3::new(0.96, 0.04, 1.24));
-                    self.boxes.push(InstanceRaw::new(
-                        p, Vec3::new(rot.x, rot.y + 0.06, rot.z), s,
-                        [0.80 * dim, 0.78 * dim, 0.73 * dim], [0.80 * dim, 0.78 * dim, 0.73 * dim],
-                        [0.0; 3], 0.02, 0.85, 0.0, 0, seed,
-                    ));
-                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.075, z), Vec3::new(0.96, 0.048, 1.24));
-                    self.boxes.push(InstanceRaw::new(
-                        p, rot, s,
-                        [0.94 * dim, 0.92 * dim, 0.87 * dim], [0.94 * dim, 0.92 * dim, 0.87 * dim],
-                        [boost * 0.35, boost * 0.35, boost * 0.30], 0.02, 0.76, 0.05, 3, seed,
-                    ));
-                    let (p, s) = file_icon(anchor, Vec3::new(x - 0.24, y + 0.106, z - 0.47), Vec3::new(0.32, 0.024, 0.075));
-                    self.boxes.push(InstanceRaw::new(
-                        p, rot, s,
-                        [0.18 * dim, 0.76 * dim, 0.58 * dim], [0.18 * dim, 0.76 * dim, 0.58 * dim],
-                        [0.04, 0.20, 0.14], 0.82, 0.20, 0.4, 5, seed,
-                    ));
-                }
-                FileKind::Code => {
-                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.10, z), Vec3::new(1.12, 0.16, 0.72));
-                    self.boxes.push(InstanceRaw::new(
-                        p, rot, s,
-                        [0.10 * dim, 0.13 * dim, 0.19 * dim], [0.10 * dim, 0.13 * dim, 0.19 * dim],
-                        [0.0, boost * 0.4, boost * 0.6], 0.90, 0.22, 0.38, 5, seed,
-                    ));
-                    let (p, s) = file_icon(anchor, Vec3::new(x - 0.06, y + 0.19, z - 0.22), Vec3::new(0.80, 0.026, 0.055));
-                    self.boxes.push(InstanceRaw::new(
-                        p, rot, s,
-                        [0.20, 0.88, 1.0], [0.20, 0.88, 1.0], [0.35 * dim, 1.55 * dim, 2.05 * dim],
-                        0.1, 0.2, 0.0, 0, seed,
-                    ));
-                    let (p, s) = file_icon(anchor, Vec3::new(x + 0.44, y + 0.10, z), Vec3::new(0.15, 0.11, 0.45));
-                    self.boxes.push(InstanceRaw::new(
-                        p, rot, s,
-                        [0.90 * dim, 0.70 * dim, 0.24 * dim], [0.90 * dim, 0.70 * dim, 0.24 * dim],
-                        [0.0; 3], 0.96, 0.14, 0.35, 5, seed,
-                    ));
-                }
-                FileKind::Media => {
-                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.34, z - 0.20), Vec3::new(0.28, 0.68, 0.07));
-                    self.boxes.push(InstanceRaw::new(
-                        p, Vec3::new(rot.x + 0.42, rot.y, rot.z), s,
-                        [0.14 * dim, 0.15 * dim, 0.18 * dim], [0.14 * dim, 0.15 * dim, 0.18 * dim],
-                        [0.0; 3], 0.78, 0.32, 0.1, 5, seed,
-                    ));
-                    let qf = Quat::from_euler(glam::EulerRot::YXZ, rot.y, rot.x - 0.22, rot.z);
-                    let (frame_c, frame_s) = file_icon(anchor, Vec3::new(x, y + 0.46, z), Vec3::new(1.18, 0.86, 0.08));
-                    self.panels.push(InstanceRaw::from_quat(
-                        frame_c,
-                        qf,
-                        frame_s,
-                        [0.15 * dim, 0.16 * dim, 0.20 * dim],
-                        [0.15 * dim, 0.16 * dim, 0.20 * dim],
-                        [boost * 0.5, boost * 0.2, boost * 0.3],
-                        0.85,
-                        0.24,
-                        0.40,
-                        5,
-                        seed,
-                    ));
-                    let (_, print_s) = file_icon(anchor, frame_c, Vec3::new(1.02, 0.72, 1.0));
-                    self.quads.push(InstanceRaw::from_quat(
-                        frame_c + qf * Vec3::new(0.0, 0.0, frame_s.z * 0.5 + 0.004),
-                        qf,
-                        print_s,
-                        [dim, dim, dim],
-                        [0.10 * dim, 0.11 * dim, 0.14 * dim],
-                        [0.14 * dim, 0.10 * dim, 0.16 * dim],
-                        0.08,
-                        0.10,
-                        0.98,
-                        4,
-                        seed,
-                    ));
-                }
-                FileKind::Model => {
-                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.07, z), Vec3::new(0.84, 0.13, 0.84));
-                    self.cyls.push(InstanceRaw::new(
-                        p, rot, s,
-                        [0.13 * dim, 0.15 * dim, 0.21 * dim], [0.13 * dim, 0.15 * dim, 0.21 * dim],
-                        [0.0; 3], 0.90, 0.20, 0.35, 5, seed,
-                    ));
-                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.44, z), Vec3::new(0.58, 0.62, 0.58));
-                    self.cyls.push(InstanceRaw::new(
-                        p, Vec3::new(rot.x, rot.y + info.time * 0.6, rot.z), s,
-                        [0.64 * dim, 0.40 * dim, 0.96 * dim], [0.64 * dim, 0.40 * dim, 0.96 * dim],
-                        [(0.72 + boost) * dim, (0.30 + boost * 0.5) * dim, (1.35 + boost) * dim],
-                        0.35, 0.08, 0.98, 0, seed,
-                    ));
-                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.78, z), Vec3::new(0.68, 0.08, 0.68));
-                    self.cyls.push(InstanceRaw::new(
-                        p, rot, s,
-                        [0.18 * dim, 0.20 * dim, 0.26 * dim], [0.18 * dim, 0.20 * dim, 0.26 * dim],
-                        [0.0; 3], 0.92, 0.18, 0.4, 5, seed,
-                    ));
-                }
-                FileKind::Archive => {
-                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.32, z), Vec3::new(0.88, 0.64, 0.88));
-                    self.boxes.push(InstanceRaw::new(
-                        p, rot, s,
-                        [0.48 * dim, 0.35 * dim, 0.21 * dim], [0.48 * dim, 0.35 * dim, 0.21 * dim],
-                        [boost * 0.35, boost * 0.25, boost * 0.08], 0.15, 0.60, 0.1, 0, seed,
-                    ));
-                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.32, z), Vec3::new(0.92, 0.11, 0.92));
-                    self.boxes.push(InstanceRaw::new(
-                        p, rot, s,
-                        [0.16 * dim, 0.18 * dim, 0.22 * dim], [0.16 * dim, 0.18 * dim, 0.22 * dim],
-                        [0.0; 3], 0.86, 0.24, 0.3, 5, seed,
-                    ));
-                    let (p, s) = file_icon(anchor, Vec3::new(x, y + 0.65, z), Vec3::new(0.22, 0.04, 0.90));
-                    self.boxes.push(InstanceRaw::new(
-                        p, rot, s,
-                        [0.95 * dim, 0.72 * dim, 0.20 * dim], [0.95 * dim, 0.72 * dim, 0.20 * dim],
-                        [0.55 * dim, 0.36 * dim, 0.06 * dim], 0.4, 0.22, 0.35, 0, seed,
-                    ));
+                FileKind::Doc | FileKind::Code | FileKind::Media | FileKind::Model | FileKind::Archive => {
+                    self.push_file_card(anchor, x, y, z, rot, dim, boost, &item.path);
                 }
             }
         }
@@ -1321,6 +1468,9 @@ impl DeskRenderer {
         info: &RenderStateInfo<'_>,
     ) {
         let (bulb_pos, aim_dir) = self.build_scene_instances(info);
+        if let Some(px) = self.icons.take_upload() {
+            upload_rgba(queue, &self.icon_tex, px, crate::file_icons::ATLAS, crate::file_icons::ATLAS);
+        }
         self.boxes.upload(queue);
         self.panels.upload(queue);
         self.quads.upload(queue);
@@ -1480,6 +1630,39 @@ fn file_icon(anchor: Vec3, pos: Vec3, scale: Vec3) -> (Vec3, Vec3) {
         anchor + (pos - anchor) * FILE_ICON_SCALE,
         scale * FILE_ICON_SCALE,
     )
+}
+
+fn flap_angle(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    let slam = t.powf(1.65) * std::f32::consts::PI;
+    if t > 0.84 {
+        let u = (t - 0.84) / 0.16;
+        slam + (u * std::f32::consts::PI).sin() * (1.0 - u) * 0.05
+    } else {
+        slam
+    }
+}
+
+fn upload_rgba(queue: &wgpu::Queue, tex: &wgpu::Texture, rgba: &[u8], width: u32, height: u32) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        rgba,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(width * 4),
+            rows_per_image: Some(height),
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
 }
 
 fn upload_polaroid_rgba(queue: &wgpu::Queue, tex: &wgpu::Texture, rgba: &[u8]) {

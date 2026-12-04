@@ -95,6 +95,7 @@ pub fn draw_hud(
     polaroid_hover: bool,
     desktop_mode: bool,
     menu_open: &mut bool,
+    show_file_names: &mut bool,
     search_query: &mut String,
     toast: Option<&str>,
 ) -> Vec<UiAction> {
@@ -189,22 +190,19 @@ pub fn draw_hud(
             continue;
         }
 
-        if dim {
+        let hover_label = !*show_file_names && hovered_id == Some(item.id.as_str());
+        if !hover_label && (dim || !*show_file_names) {
             continue;
         }
-        let lift_h = match item.kind {
-            FileKind::Media | FileKind::Model => 1.02,
-            FileKind::Archive => 0.82,
-            _ => 0.36,
-        } * FILE_ICON_SCALE;
+        let lift_h = 1.08 * FILE_ICON_SCALE;
         let world_pt = Vec3::new(item.x, MAT_TOP_Y + item.y + lift_h, item.z);
         let Some((pos, _)) = camera.project_to_screen(world_pt, logical_size) else {
             continue;
         };
 
-        let short_name = truncate_chars(&item.name, 14);
+        let short_name = if hover_label { item.name.clone() } else { truncate_chars(&item.name, 14) };
         let font = FontId::proportional(if is_hot { 12.0 } else { 11.0 });
-        let galley = painter.layout_no_wrap(
+        let galley = painter.layout(
             short_name,
             font,
             if is_hot {
@@ -212,6 +210,7 @@ pub fn draw_hud(
             } else {
                 Color32::from_rgb(232, 228, 222)
             },
+            (logical_size.x - 48.0).clamp(64.0, 360.0),
         );
 
         let pad_x = 7.5;
@@ -219,7 +218,13 @@ pub fn draw_hud(
         let dot_space = 10.5;
         let w = galley.size().x + pad_x * 2.0 + dot_space;
         let h = galley.size().y + pad_y * 2.0;
-        let rect = Rect::from_center_size(Pos2::new(pos.x, pos.y - h * 0.5), Vec2::new(w, h));
+        let rect = if hover_label {
+            let bottom = (pos.y - 32.0).max(h + 3.0);
+            let left = (pos.x - w * 0.5).clamp(0.0, (logical_size.x - w).max(0.0));
+            Rect::from_min_size(Pos2::new(left, bottom - h), Vec2::new(w, h))
+        } else {
+            Rect::from_center_size(Pos2::new(pos.x, pos.y - h * 0.5), Vec2::new(w, h))
+        };
 
         let ac = item.kind.accent_rgb();
         let accent = Color32::from_rgb(
@@ -227,6 +232,11 @@ pub fn draw_hud(
             (ac[1] * 255.0) as u8,
             (ac[2] * 255.0) as u8,
         );
+        if hover_label {
+            let line = [Pos2::new(pos.x, pos.y), Pos2::new(pos.x, rect.bottom())];
+            painter.line_segment(line, Stroke::new(3.0_f32, accent.gamma_multiply(0.24)));
+            painter.line_segment(line, Stroke::new(1.0_f32, accent));
+        }
         let bg = if is_hot {
             Color32::from_rgba_unmultiplied(18, 17, 16, 225)
         } else {
@@ -388,6 +398,13 @@ pub fn draw_hud(
                             }
                             if ui.selectable_label(material == DeskMaterial::Oak, "白橡木").clicked() {
                                 actions.push(UiAction::SetMaterial(DeskMaterial::Oak));
+                            }
+                        });
+
+                        ui.horizontal(|ui| {
+                            let names = if *show_file_names { "文件名: 开" } else { "文件名: 关" };
+                            if ui.selectable_label(*show_file_names, names).clicked() {
+                                *show_file_names = !*show_file_names;
                             }
                         });
 

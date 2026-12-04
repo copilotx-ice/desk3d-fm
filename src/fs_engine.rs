@@ -19,7 +19,7 @@ pub const BINDER_H: f32 = 1.14;
 pub const BINDER_D: f32 = 0.86;
 pub const BINDER_STEP_X: f32 = 0.72;
 /// Desk file props (papers, cards, frames) are a quarter of the original size.
-pub const FILE_ICON_SCALE: f32 = 0.25;
+pub const FILE_ICON_SCALE: f32 = 0.375;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileKind {
@@ -169,11 +169,9 @@ impl DeskItem {
                 Vec3::new(self.x - BINDER_W * 0.54, y0, self.z - BINDER_D * 0.5),
                 Vec3::new(self.x + BINDER_W * 0.54, y0 + BINDER_H, self.z + BINDER_D * 0.52),
             ),
-            FileKind::Doc => scale_file_aabb(self.x, y0, self.z, Vec3::new(-0.56, 0.0, -0.68), Vec3::new(0.56, 0.22, 0.68)),
-            FileKind::Code => scale_file_aabb(self.x, y0, self.z, Vec3::new(-0.62, 0.0, -0.44), Vec3::new(0.62, 0.28, 0.44)),
-            FileKind::Media => scale_file_aabb(self.x, y0, self.z, Vec3::new(-0.64, 0.0, -0.42), Vec3::new(0.64, 0.96, 0.26)),
-            FileKind::Model => scale_file_aabb(self.x, y0, self.z, Vec3::new(-0.48, 0.0, -0.48), Vec3::new(0.48, 0.92, 0.48)),
-            FileKind::Archive => scale_file_aabb(self.x, y0, self.z, Vec3::new(-0.52, 0.0, -0.52), Vec3::new(0.52, 0.76, 0.52)),
+            FileKind::Doc | FileKind::Code | FileKind::Media | FileKind::Model | FileKind::Archive => {
+                scale_file_aabb(self.x, y0, self.z, Vec3::new(-0.46, 0.0, -0.36), Vec3::new(0.46, 0.98, 0.38))
+            }
         }
     }
 }

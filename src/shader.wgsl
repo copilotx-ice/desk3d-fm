@@ -15,6 +15,10 @@ struct SceneUniforms {
 @group(0) @binding(2) var shadow_sampler: sampler_comparison;
 @group(0) @binding(3) var polaroid_tex: texture_2d<f32>;
 @group(0) @binding(4) var polaroid_samp: sampler;
+@group(0) @binding(5) var digit_tex: texture_2d<f32>;
+@group(0) @binding(6) var digit_samp: sampler;
+@group(0) @binding(7) var icon_tex: texture_2d<f32>;
+@group(0) @binding(8) var icon_samp: sampler;
 
 struct VertexIn {
     @location(0) pos: vec3<f32>,
@@ -294,7 +298,32 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         (in.local_pos.x - pol_bmin.x) / (pol_bmax.x - pol_bmin.x),
         (pol_bmax.y - in.local_pos.y) / (pol_bmax.y - pol_bmin.y),
     );
-    let pol_sample = textureSample(polaroid_tex, polaroid_samp, clamp(pol_uv, vec2<f32>(0.0), vec2<f32>(1.0))).rgb;
+
+
+    // Split-flap leaf. extra.y = digit, extra.z = 0 top / 1 bottom / 2 falling back.
+    let digit_i = clamp(floor(in.extra.y + 0.5), 0.0, 9.0);
+    let flap_mode = in.extra.z;
+    let u_local = clamp(in.local_pos.x + 0.5, 0.0, 1.0);
+    let flap_u = select(u_local, 1.0 - u_local, flap_mode > 1.5);
+    let v_top = 0.5 * (0.5 - in.local_pos.y);
+    let v_bottom = 0.5 + 0.5 * (0.5 - in.local_pos.y);
+    let v_back = 0.75 + 0.5 * in.local_pos.y;
+    let flap_v = clamp(select(v_top, select(v_bottom, v_back, flap_mode > 1.5), flap_mode > 0.5), 0.0, 1.0);
+    let digit_uv = vec2<f32>((flap_u + digit_i) / 10.0, flap_v);
+
+
+    // File-icon card. extra.y = atlas slot, extra.w = face width/height.
+    let icon_slot = clamp(floor(in.extra.y + 0.5), 0.0, 63.0);
+    let icon_aspect = max(in.extra.w, 0.2);
+    let icon_wide = step(1.0, icon_aspect);
+    let icon_su = mix(in.local_pos.x, in.local_pos.x * icon_aspect, icon_wide);
+    let icon_sv = mix(in.local_pos.y / icon_aspect, in.local_pos.y, icon_wide);
+    let icon_uv = vec2<f32>(icon_su + 0.5, 0.5 - icon_sv);
+    let icon_col = icon_slot - floor(icon_slot / 8.0) * 8.0;
+    let icon_row = floor(icon_slot / 8.0);
+    let icon_cell = (clamp(icon_uv, vec2<f32>(0.0), vec2<f32>(1.0)) + vec2<f32>(icon_col, icon_row)) / 8.0;
+
+    let icon_in = step(0.0, icon_uv.x) * step(icon_uv.x, 1.0) * step(0.0, icon_uv.y) * step(icon_uv.y, 1.0);
 
     // 8 = REAL SEE-THROUGH WIRE-MESH METAL WASTEBASKET (discard diamond holes after sampling)
     var punch_hole = false;
@@ -468,9 +497,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let outside = max(d.x, d.y);
         let aa = max(max(frame_fw.x, frame_fw.y), 0.001);
         let cover = (1.0 - smoothstep(-aa, aa, outside)) * select(0.0, 1.0, on_front);
-        albedo = mix(albedo, pol_sample, cover);
+        albedo = mix(albedo, textureSampleLevel(polaroid_tex, polaroid_samp, clamp(pol_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb, cover);
         roughness = mix(roughness, 0.16, cover);
         clearcoat = mix(clearcoat, 0.9, cover);
+    }
+    // 10 = real OS file icon on the front of a desk card
+    else if (mat_type == 10 && in.local_pos.z > 0.30) {
+        let edge = max(max(frame_fw.x, frame_fw.y), 0.001);
+        let inset = min(min(icon_uv.x, 1.0 - icon_uv.x), min(icon_uv.y, 1.0 - icon_uv.y));
+        let cover = icon_in * smoothstep(0.0, edge * 1.4, inset + edge);
+        albedo = mix(albedo, textureSampleLevel(icon_tex, icon_samp, icon_cell, 0.0).rgb, cover);
+        roughness = mix(roughness, 0.42, cover);
+        metallic = mix(metallic, 0.0, cover);
+    }
+    // 11 = split-flap leaf. The mesh is a one-sided card, so every drawn pixel is the printed face.
+    else if (mat_type == 11) {
+        albedo = textureSampleLevel(digit_tex, digit_samp, digit_uv, 0.0).rgb;
+        roughness = 0.58;
+        metallic = 0.0;
+        clearcoat = 0.08;
+        let hinge_edge = select(in.local_pos.y + 0.5, 0.5 - in.local_pos.y, flap_mode > 0.5 && flap_mode < 1.5);
+        let crease = smoothstep(0.18, 0.0, hinge_edge);
+        albedo *= mix(1.0, 0.62, crease);
+        let tooth = vnoise(in.local_pos.xy * 28.0);
+        albedo *= 0.94 + tooth * 0.08;
     }
 
     let ao = compute_crevice_ao(in.world_pos, N);
