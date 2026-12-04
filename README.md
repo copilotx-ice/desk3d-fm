@@ -2,6 +2,8 @@
 
 基于 **纯 Rust + `wgpu`（Metal / DirectX 12 / Vulkan）** 打造的**系统级 3D 实景书桌桌面**与文件管理器。
 
+![Windows 版 3D 书桌全景，展示台灯、文件书架、桌面图标和翻页钟](docs/screenshots/desktop-overview.png)
+
 ## 系统级桌面体验（不是打开一个普通窗口！）
 
 - **macOS**：安装为 `/Applications/DESK-3D.app`（`LSUIElement = true` 隐藏 Dock 与 `⌘+Tab`）+ `LaunchAgent` 开机自启，直接常驻系统桌面层（`kCGDesktopIconWindowLevel + 1`），所有普通应用窗口均浮于其上，桌面本身即可点击书脊与拖拽归档。
